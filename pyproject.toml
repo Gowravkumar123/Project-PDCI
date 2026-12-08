@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdci"
+version = "0.1.0"
+description = "Personal Distributed Computing Infrastructure - a cross-platform resource pool for home/office machines"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Gowrav" }]
+keywords = ["distributed", "scheduler", "cluster", "fastapi", "workers"]
+
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "pydantic>=2.6",
+    "pydantic-settings>=2.2",
+    "SQLAlchemy>=2.0",
+    "httpx>=0.27",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+gpu = ["pynvml>=11.5"]              # NVIDIA GPU telemetry
+pdf = ["pypdf>=4.0"]               # pdf_metadata task handler
+postgres = ["psycopg[binary]>=3"] # PostgreSQL backend
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+pdci = "pdci.cli:main"
+pdci-controller = "pdci.controller.main:main"
+pdci-worker = "pdci.worker.main:main"
+
+[project.urls]
+Homepage = "https://github.com/Gowravkumar123/Project-PDCI"
+Repository = "https://github.com/Gowravkumar123/Project-PDCI"
+
+[tool.setuptools.packages.find]
+include = ["pdci*"]
+
+[tool.setuptools.package-data]
+"pdci.controller" = ["static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]

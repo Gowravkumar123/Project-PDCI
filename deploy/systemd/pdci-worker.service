@@ -1,0 +1,28 @@
+# PDCI worker as a systemd service (Linux).
+#   sudo cp deploy/systemd/pdci-worker.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pdci-worker
+#   journalctl -u pdci-worker -f
+#
+# Run the worker under a dedicated low-privilege account (least privilege).
+[Unit]
+Description=PDCI Worker (execution plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pdci
+Group=pdci
+WorkingDirectory=/opt/pdci
+EnvironmentFile=/opt/pdci/.env
+ExecStart=/opt/pdci/.venv/bin/pdci-worker
+Restart=on-failure
+RestartSec=3
+# Hardening: the worker only needs its own data dir and outbound network.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/pdci
+
+[Install]
+WantedBy=multi-user.target

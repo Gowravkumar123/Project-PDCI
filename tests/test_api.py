@@ -120,3 +120,31 @@ def test_cluster_summary(settings):
     assert r.status_code == 200
     body = r.json()
     assert "nodes_total" in body and "tasks_by_state" in body
+
+
+def test_pause_resume_directive_flow(settings):
+    client, _ = _make_client(settings)
+    reg = {
+        "node_id": "w1", "hostname": "w1", "os": "linux",
+        "capabilities": ["prime_count"],
+        "policy": {"mode": "idle", "max_cpu_percent": 100, "memory_reserve_mb": 512},
+        "resources": _snapshot(),
+    }
+    client.post("/api/v1/nodes/register", json=reg, headers=_auth(settings))
+
+    # Pausing an unknown worker 404s.
+    assert client.post("/api/v1/workers/ghost/pause", headers=_auth(settings)).status_code == 404
+
+    # Queue a pause; it is delivered on the next heartbeat, then drained.
+    assert client.post("/api/v1/workers/w1/pause", headers=_auth(settings)).status_code == 200
+    hb = {"node_id": "w1", "status": "online", "resources": _snapshot()}
+    r = client.post("/api/v1/nodes/heartbeat", json=hb, headers=_auth(settings))
+    assert r.json()["directives"] == ["pause"]
+    # Second heartbeat: already drained.
+    r = client.post("/api/v1/nodes/heartbeat", json=hb, headers=_auth(settings))
+    assert r.json()["directives"] == []
+
+    # Resume works the same way.
+    assert client.post("/api/v1/workers/w1/resume", headers=_auth(settings)).status_code == 200
+    r = client.post("/api/v1/nodes/heartbeat", json=hb, headers=_auth(settings))
+    assert r.json()["directives"] == ["resume"]

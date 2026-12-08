@@ -53,13 +53,18 @@ class WorkerAgent:
         self._pool: ProcessPoolExecutor | None = None
         # task_id -> (Future, start_time)
         self._inflight: dict[str, tuple[Future, float]] = {}
+        # Paused via a controller directive (owner can also pause via config mode).
+        self._paused = False
 
     # -- policy ------------------------------------------------------------- #
     def _policy(self) -> ParticipationPolicy:
-        try:
-            mode = ParticipationMode(self.settings.mode)
-        except ValueError:
-            mode = ParticipationMode.normal
+        if self._paused:
+            mode = ParticipationMode.paused
+        else:
+            try:
+                mode = ParticipationMode(self.settings.mode)
+            except ValueError:
+                mode = ParticipationMode.normal
         return ParticipationPolicy(
             mode=mode,
             max_cpu_percent=self.settings.max_cpu_percent,
@@ -108,8 +113,23 @@ class WorkerAgent:
             if resp.status_code == 404:
                 log.warning("controller forgot us; re-registering")
                 self.register()
+                return
+            if resp.status_code == 200:
+                self._apply_directives(resp.json().get("directives", []))
         except httpx.HTTPError as exc:
             log.warning("heartbeat failed: %s", exc)
+
+    def _apply_directives(self, pending: list[str]) -> None:
+        for d in pending:
+            if d == "pause" and not self._paused:
+                self._paused = True
+                log.warning("received PAUSE directive; not accepting new tasks")
+            elif d == "resume" and self._paused:
+                self._paused = False
+                log.info("received RESUME directive; accepting tasks again")
+            elif d == "drain":
+                self._paused = True
+                log.warning("received DRAIN directive; finishing running tasks, no new ones")
 
     def _heartbeat_loop(self) -> None:
         while not self._stop.wait(self.settings.heartbeat_interval_s):
@@ -120,7 +140,7 @@ class WorkerAgent:
         return self.max_concurrent - len(self._inflight)
 
     def _pull_and_dispatch(self) -> None:
-        if self._capacity() <= 0:
+        if self._paused or self._capacity() <= 0:
             return
         try:
             resp = self._client.get(f"/api/v1/workers/{self.node_id}/tasks")

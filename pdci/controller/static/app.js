@@ -3,13 +3,39 @@
 const $ = (sel) => document.querySelector(sel);
 const tokenInput = $("#token");
 
-function authHeaders() {
-  return { Authorization: `Bearer ${tokenInput.value.trim()}` };
+// Known task types and their primary payload field (type, label, default).
+const TASK_FIELDS = {
+  echo: { key: "message", type: "text", label: "Message", def: "hello" },
+  sleep: { key: "seconds", type: "number", label: "Seconds", def: 2 },
+  prime_count: { key: "n", type: "number", label: "n (upper bound)", def: 1000000 },
+  pdf_metadata: { key: "path", type: "text", label: "PDF path (in worker sandbox)", def: "" },
+};
+
+let knownTypes = Object.keys(TASK_FIELDS);
+
+function authHeaders(json) {
+  const h = { Authorization: `Bearer ${tokenInput.value.trim()}` };
+  if (json) h["Content-Type"] = "application/json";
+  return h;
 }
 
-async function api(path) {
-  const res = await fetch(path, { headers: authHeaders() });
+async function apiGet(path) {
+  const res = await fetch(path, { headers: authHeaders(false) });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  return res.json();
+}
+
+async function apiPost(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: authHeaders(!!body),
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    let detail = `${res.status}`;
+    try { detail = (await res.json()).detail || detail; } catch (e) {}
+    throw new Error(detail);
+  }
   return res.json();
 }
 
@@ -20,10 +46,7 @@ function el(tag, cls, text) {
   return e;
 }
 
-function badge(value) {
-  const span = el("span", `badge s-${value}`, value);
-  return span;
-}
+function badge(value) { return el("span", `badge s-${value}`, value); }
 
 function bar(pct) {
   const wrap = el("span", "bar");
@@ -38,6 +61,105 @@ function mb(v) {
   return `${Math.round(v)} MB`;
 }
 
+const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
+
+// --------------------------------------------------------------------------- //
+// Submit form
+// --------------------------------------------------------------------------- //
+function renderTypeOptions() {
+  const sel = $("#f-type");
+  const current = sel.value;
+  sel.innerHTML = "";
+  for (const t of knownTypes) {
+    const o = el("option", null, t);
+    o.value = t;
+    sel.appendChild(o);
+  }
+  if (knownTypes.includes(current)) sel.value = current;
+  renderDynamicField();
+}
+
+function renderDynamicField() {
+  const type = $("#f-type").value;
+  const spec = TASK_FIELDS[type];
+  const wrap = $("#field-dynamic");
+  wrap.innerHTML = "";
+  if (!spec) return;
+  wrap.appendChild(el("label", null, spec.label));
+  const input = document.createElement("input");
+  input.id = "f-payload";
+  input.type = spec.type;
+  input.value = spec.def;
+  wrap.appendChild(input);
+}
+
+async function onSubmit(ev) {
+  ev.preventDefault();
+  const msg = $("#submit-msg");
+  const type = $("#f-type").value;
+  const spec = TASK_FIELDS[type];
+  const count = Math.max(1, parseInt($("#f-count").value || "1", 10));
+
+  const payload = {};
+  if (spec) {
+    const raw = $("#f-payload").value;
+    payload[spec.key] = spec.type === "number" ? Number(raw) : raw;
+  }
+  const requirements = {
+    cpu_cores: Number($("#f-cpu").value || 1),
+    memory_mb: Number($("#f-mem").value || 64),
+    os: "any",
+  };
+  const priority = parseInt($("#f-priority").value || "100", 10);
+  const batchId = count > 1 ? `ui-${Date.now().toString(36)}` : null;
+
+  try {
+    msg.textContent = `submitting ${count} task(s)…`;
+    for (let i = 0; i < count; i++) {
+      await apiPost("/api/v1/tasks", {
+        task_type: type,
+        payload: count > 1 ? { ...payload, i } : payload,
+        requirements,
+        priority,
+        max_retries: 2,
+        batch_id: batchId,
+        idempotency_key: batchId ? `${batchId}:${i}` : null,
+      });
+    }
+    msg.textContent = count > 1
+      ? `submitted ${count} '${type}' tasks (batch ${batchId}).`
+      : `submitted 1 '${type}' task.`;
+    tick();
+  } catch (err) {
+    msg.textContent = `submit failed: ${err.message}`;
+  }
+}
+
+// --------------------------------------------------------------------------- //
+// Actions
+// --------------------------------------------------------------------------- //
+async function pauseResume(nodeId, action) {
+  try {
+    await apiPost(`/api/v1/workers/${encodeURIComponent(nodeId)}/${action}`, null);
+    $("#submit-msg").textContent = `${action} queued for ${nodeId}`;
+    tick();
+  } catch (err) {
+    $("#submit-msg").textContent = `${action} failed: ${err.message}`;
+  }
+}
+
+async function cancelTask(taskId) {
+  try {
+    await apiPost(`/api/v1/tasks/${taskId}/cancel`, null);
+    tick();
+  } catch (err) {
+    $("#submit-msg").textContent = `cancel failed: ${err.message}`;
+  }
+}
+
+// --------------------------------------------------------------------------- //
+// Rendering
+// --------------------------------------------------------------------------- //
 function renderKpis(summary, avail) {
   const kpis = $("#kpis");
   kpis.innerHTML = "";
@@ -62,7 +184,9 @@ function renderKpis(summary, avail) {
 function renderNodes(data) {
   const tbody = $("#nodes tbody");
   tbody.innerHTML = "";
+  const caps = new Set();
   for (const n of data.nodes) {
+    (n.capabilities || []).forEach((c) => caps.add(c));
     const tr = el("tr");
     tr.appendChild(el("td", "mono", n.node_id));
     tr.appendChild(el("td", null, n.os));
@@ -82,8 +206,25 @@ function renderNodes(data) {
     tr.appendChild(el("td", null, n.gpus.length ? n.gpus.map((g) => g.name).join(", ") : "—"));
     tr.appendChild(el("td", null, n.on_ac_power ? "AC" : "battery"));
     tr.appendChild(el("td", "mono", n.available_to_cluster.cpu_cores.toFixed(2)));
-    tr.appendChild(el("td", null, (n.policy && n.policy.mode) || "—"));
+    const mode = (n.policy && n.policy.mode) || "—";
+    tr.appendChild(el("td", null, mode));
+
+    const act = el("td");
+    const paused = mode === "paused";
+    const btn = el("button", "btn-sm", paused ? "Resume" : "Pause");
+    btn.onclick = () => pauseResume(n.node_id, paused ? "resume" : "pause");
+    act.appendChild(btn);
+    tr.appendChild(act);
+
     tbody.appendChild(tr);
+  }
+  // Keep the task-type dropdown in sync with what workers can actually run.
+  if (caps.size) {
+    const merged = Array.from(new Set([...Object.keys(TASK_FIELDS), ...caps]));
+    if (merged.join() !== knownTypes.join()) {
+      knownTypes = merged;
+      renderTypeOptions();
+    }
   }
 }
 
@@ -99,12 +240,19 @@ function renderTasks(data) {
     const st = el("td"); st.appendChild(badge(t.state)); tr.appendChild(st);
     tr.appendChild(el("td", "mono", t.assigned_node_id || "—"));
     tr.appendChild(el("td", null, `${t.attempts}/${t.max_retries}`));
-    tr.appendChild(el("td", "mono", t.batch_id ? t.batch_id.slice(0, 10) : "—"));
+    tr.appendChild(el("td", "mono", t.batch_id ? t.batch_id.slice(0, 12) : "—"));
     let detail = "—";
     if (t.error) detail = t.error;
     else if (t.result) detail = JSON.stringify(t.result);
-    const d = el("td", "mono", detail.length > 60 ? detail.slice(0, 57) + "…" : detail);
-    tr.appendChild(d);
+    tr.appendChild(el("td", "mono", detail.length > 50 ? detail.slice(0, 47) + "…" : detail));
+
+    const act = el("td");
+    if (!TERMINAL.has(t.state)) {
+      const btn = el("button", "btn-sm btn-danger", "Cancel");
+      btn.onclick = () => cancelTask(t.task_id);
+      act.appendChild(btn);
+    }
+    tr.appendChild(act);
     tbody.appendChild(tr);
   }
   $("#task-counts").textContent =
@@ -115,10 +263,10 @@ async function tick() {
   const status = $("#status");
   try {
     const [summary, nodes, tasks, avail] = await Promise.all([
-      api("/api/v1/cluster/summary"),
-      api("/api/v1/nodes"),
-      api("/api/v1/tasks?limit=100"),
-      api("/api/v1/resources/available"),
+      apiGet("/api/v1/cluster/summary"),
+      apiGet("/api/v1/nodes"),
+      apiGet("/api/v1/tasks?limit=100"),
+      apiGet("/api/v1/resources/available"),
     ]);
     renderKpis(summary, avail);
     renderNodes(nodes);
@@ -132,6 +280,10 @@ async function tick() {
   }
 }
 
+// Wire up
+renderTypeOptions();
+$("#f-type").addEventListener("change", renderDynamicField);
+$("#submit-form").addEventListener("submit", onSubmit);
 tokenInput.addEventListener("change", tick);
 tick();
 setInterval(tick, 2000);

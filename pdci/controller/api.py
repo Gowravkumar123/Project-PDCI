@@ -31,7 +31,7 @@ from .db import get_session
 from .models import Node, Task
 from .scheduler import effective_available, node_online
 from .security import require_token
-from . import services
+from . import directives, services
 
 router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_token)])
 
@@ -67,8 +67,8 @@ def heartbeat(
     node = services.apply_heartbeat(session, hb)
     if node is None:
         raise HTTPException(status_code=404, detail="unknown node; register first")
-    directives: list[str] = []
-    return HeartbeatResponse(acknowledged=True, directives=directives)
+    pending = directives.drain(hb.node_id)
+    return HeartbeatResponse(acknowledged=True, directives=pending)
 
 
 @router.get("/nodes", tags=["nodes"])
@@ -213,6 +213,28 @@ def get_worker(
         "status": "online" if node_online(node.heartbeat, now, settings.stale_after_s) else node.status,
         "active_tasks": [services.task_to_view(t).model_dump(mode="json") for t in running],
     }
+
+
+@router.post("/workers/{node_id}/pause", tags=["workers"])
+def pause_worker(node_id: str, session: Session = Depends(get_session)):
+    """Ask a worker to stop accepting new tasks (running tasks finish).
+
+    The directive is delivered on the worker's next heartbeat; the owner can also
+    pause locally via the worker's own policy.
+    """
+    if session.get(Node, node_id) is None:
+        raise HTTPException(status_code=404, detail="worker not found")
+    directives.enqueue(node_id, "pause")
+    return {"node_id": node_id, "directive": "pause", "queued": True}
+
+
+@router.post("/workers/{node_id}/resume", tags=["workers"])
+def resume_worker(node_id: str, session: Session = Depends(get_session)):
+    """Allow a paused worker to accept tasks again."""
+    if session.get(Node, node_id) is None:
+        raise HTTPException(status_code=404, detail="worker not found")
+    directives.enqueue(node_id, "resume")
+    return {"node_id": node_id, "directive": "resume", "queued": True}
 
 
 @router.get("/workers/{node_id}/tasks", tags=["workers"])

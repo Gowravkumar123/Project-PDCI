@@ -22,6 +22,8 @@ failure recovery). See [What's built vs. out of scope](#whats-built-vs-out-of-sc
 - [Architecture](#architecture)
 - [Quickstart (single machine)](#quickstart-single-machine)
 - [Multi-machine / LAN setup](#multi-machine--lan-setup)
+- [Deploy & install on other machines](#deploy--install-on-other-machines)
+- [Interacting: dashboard & CLI](#interacting-dashboard--cli)
 - [Security & privacy model](#security--privacy-model)
 - [Configuration](#configuration)
 - [Scheduling](#scheduling)
@@ -69,21 +71,30 @@ controller) and avoids exposing an inbound command port on every machine.
 Requires **Python 3.11+**. From the project root:
 
 ```powershell
-# 1. Install dependencies (into the interpreter you'll run with)
-python -m pip install -r requirements.txt
+# 1. Install PDCI (gives the pdci / pdci-controller / pdci-worker commands)
+python -m pip install .
+#    …or for development:   python -m pip install -e ".[dev]"
+#    …or deps only:         python -m pip install -r requirements.txt
 
 # 2. Start the controller  (binds to 127.0.0.1:8080 by default)
-python -m pdci.controller.main
+pdci-controller                       # or:  python -m pdci.controller.main
 #    Dashboard:  http://127.0.0.1:8080/        API docs: http://127.0.0.1:8080/docs
 
 # 3. In another terminal, start a worker
-python -m pdci.worker.main
+pdci-worker                           # or:  python -m pdci.worker.main
 
-# 4. In a third terminal, run the proof-of-concept
-python demo/submit_tasks.py --task-type sleep --seconds 2 --tasks 12 --baseline
+# 4. Interact — submit work and watch it run, from any machine
+pdci summary
+pdci submit sleep --seconds 2 --count 12 --watch
 ```
 
-Open the dashboard to watch nodes, live resource bars, and tasks update every 2s.
+Open the dashboard to watch nodes and tasks update every 2s, **submit tasks**,
+**cancel** them, and **pause/resume** workers — all from the browser.
+
+> **If the `pdci*` commands won't run** (e.g. a Windows Application Control policy
+> blocks the generated `.exe` or a project `.venv`'s compiled DLLs), use the
+> equivalent `python -m` forms shown above and `python -m pdci.cli <command>`.
+> The entry points are standard and work on an unrestricted machine.
 
 > **Note on compiled dependencies & Windows Application Control:** some machines
 > block loading compiled extension DLLs (SQLAlchemy, pydantic-core, psutil) from
@@ -115,6 +126,82 @@ python -m pdci.worker.main
 Give the controller a DHCP reservation or stable hostname. Prefer 5/6 GHz Wi-Fi
 or Ethernet for the controller/storage host. Firewall the controller port to the
 LAN; **never expose it to the public internet** (blueprint §11).
+
+---
+
+## Deploy & install on other machines
+
+PDCI is one Python package that provides three commands: `pdci-controller`,
+`pdci-worker`, and the `pdci` client. Install it on each machine that will take
+part.
+
+**Install from the repo** (simplest):
+
+```bash
+git clone https://github.com/Gowravkumar123/Project-PDCI.git
+cd Project-PDCI
+python -m pip install .               # add [gpu] / [pdf] / [postgres] extras as needed
+# e.g.  python -m pip install ".[gpu,pdf]"
+```
+
+**Install from a built wheel** (no toolchain needed on the target):
+
+```bash
+python -m pip install build
+python -m build                       # produces dist/pdci-0.1.0-py3-none-any.whl
+# copy the wheel to each machine, then:
+python -m pip install pdci-0.1.0-py3-none-any.whl
+```
+
+**Configure** by copying [`deploy/.env.example`](deploy/.env.example) to `.env`
+and editing it (controller URL, a strong shared token, owner limits). Both the
+controller and worker read `.env` from their working directory.
+
+**Run it as a background service** (survives logout/reboot):
+
+- **Linux (systemd):** unit files in [`deploy/systemd/`](deploy/systemd/) —
+  ```bash
+  sudo cp deploy/systemd/pdci-worker.service /etc/systemd/system/
+  sudo systemctl daemon-reload && sudo systemctl enable --now pdci-worker
+  ```
+- **Windows (Task Scheduler or NSSM):** see [`deploy/WINDOWS.md`](deploy/WINDOWS.md).
+
+**Minimum to join a cluster from a new machine:** install PDCI, set
+`PDCI_WORKER_CONTROLLER_URL` to the controller and `PDCI_WORKER_AUTH_TOKEN` to
+the shared token, then run `pdci-worker`. It registers itself and appears on the
+dashboard within a few seconds.
+
+---
+
+## Interacting: dashboard & CLI
+
+**Dashboard** (`http://<controller>:8080/`): paste the bearer token once, then
+you can **submit tasks** (pick a type, fill the one payload field, set
+count/CPU/memory), **cancel** any non-terminal task, and **pause/resume** any
+worker — alongside live KPIs, per-node resource bars, and the task table. It
+refreshes every 2 seconds.
+
+**`pdci` CLI** (scriptable, works from any machine on the LAN):
+
+```bash
+pdci summary                      # cluster overview
+pdci nodes                        # per-node status, resources, mode
+pdci resources                    # capacity available to the cluster right now
+pdci submit sleep --seconds 3 --count 10 --watch
+pdci submit prime_count --n 2000000 --count 50 --mem-mb 64 --watch
+pdci submit echo --payload message=hi --payload n=3    # arbitrary payload fields
+pdci task <id>                    # full task detail (JSON)
+pdci cancel <id>
+pdci pause  <node_id>             # worker stops taking new tasks (running ones finish)
+pdci resume <node_id>
+```
+
+Point it elsewhere with `--controller http://host:8080 --token <token>` or the
+`PDCI_CONTROLLER_URL` / `PDCI_AUTH_TOKEN` environment variables.
+
+**Pause/resume** is delivered to the worker on its next heartbeat: the worker
+sets its mode to `paused` so the scheduler places no new work on it, while
+in-flight tasks finish normally.
 
 ---
 
@@ -251,6 +338,7 @@ POST /nodes/heartbeat           GET  /cluster/summary
 POST /tasks                     GET  /tasks/{id}            GET  /tasks?state=&batch_id=
 POST /tasks/{id}/cancel
 GET  /workers/{id}              GET  /workers/{id}/tasks     ← worker pulls reserved tasks
+POST /workers/{id}/pause        POST /workers/{id}/resume    ← admin pause / resume a worker
 POST /tasks/{id}/claim          POST /tasks/{id}/result      ← worker claims / reports
 ```
 
@@ -299,12 +387,15 @@ no-duplicate guarantee, and idempotency.
 
 ## What's built vs. out of scope
 
-**Built (phases 1–3 + PoC):** FastAPI controller, data model & persistence,
-worker agent with psutil/NVML telemetry, owner-protection modes, two-stage
-resource-aware scheduler with atomic reservations, typed Python execution across
-real cores, pull-based dispatch, stale-worker recovery, bearer-token auth +
-constant-time compare + fail-closed binding + optional TLS + filesystem sandbox,
-live dashboard, and the proof-of-concept driver.
+**Built (phases 1–3 + PoC + interaction/packaging):** FastAPI controller, data
+model & persistence, worker agent with psutil/NVML telemetry, owner-protection
+modes with live **pause/resume**, two-stage resource-aware scheduler with atomic
+reservations, typed Python execution across real cores, pull-based dispatch,
+stale-worker recovery, bearer-token auth + constant-time compare + fail-closed
+binding + optional TLS + filesystem sandbox, an **interactive dashboard**
+(submit/cancel/pause/resume), a **`pdci` CLI**, **pip-installable** packaging
+with console entry points, systemd/Windows service templates, and the
+proof-of-concept driver.
 
 **Out of scope for this build (by decision / later phases):**
 
@@ -323,9 +414,11 @@ live dashboard, and the proof-of-concept driver.
 ## Project layout
 
 ```
+pyproject.toml         # packaging + console entry points (pdci / pdci-controller / pdci-worker)
 pdci/
   config.py            # controller & worker settings (env-driven)
   protocol.py          # shared wire protocol (Pydantic models)
+  cli.py               # `pdci` command-line client
   controller/
     app.py  main.py    # FastAPI factory + entrypoint (fail-closed, TLS)
     api.py             # HTTP endpoints
@@ -333,13 +426,15 @@ pdci/
     scheduler.py       # eligibility filters + scoring + reservations
     services.py        # registry, task lifecycle, recovery, views
     background.py      # scheduler tick + stale-worker reaper
+    directives.py      # pause/resume/drain signalling to workers
     security.py        # bearer-token auth (constant-time)
-    static/            # dashboard (index.html, app.js, styles.css)
+    static/            # interactive dashboard (index.html, app.js, styles.css)
   worker/
-    agent.py  main.py  # lifecycle, heartbeat, pull/claim/execute/report
+    agent.py  main.py  # lifecycle, heartbeat, pull/claim/execute/report, directives
     collectors.py      # psutil / NVML telemetry
     handlers.py        # typed task handlers (+ sandbox)
 demo/submit_tasks.py   # proof-of-concept driver
+deploy/                # .env.example, systemd units, Windows service guide
 tests/                 # pytest suite
 scripts/               # run-controller.ps1 / run-worker.ps1
 ```

@@ -1,0 +1,27 @@
+# PDCI controller as a systemd service (Linux).
+#   sudo cp deploy/systemd/pdci-controller.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pdci-controller
+#   journalctl -u pdci-controller -f
+#
+# Assumes PDCI installed into a venv at /opt/pdci/.venv and an .env at /opt/pdci/.env
+[Unit]
+Description=PDCI Controller (control plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pdci
+Group=pdci
+WorkingDirectory=/opt/pdci
+EnvironmentFile=/opt/pdci/.env
+ExecStart=/opt/pdci/.venv/bin/pdci-controller
+Restart=on-failure
+RestartSec=3
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
