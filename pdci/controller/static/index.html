@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDCI Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">PDCI</span>
+      <span class="tagline">Personal Distributed Computing Infrastructure</span>
+    </div>
+    <div class="controls">
+      <label>Bearer token
+        <input id="token" type="password" value="pdci-dev-token" />
+      </label>
+      <span id="status" class="status">connecting…</span>
+    </div>
+  </header>
+
+  <section class="kpis" id="kpis"></section>
+
+  <main>
+    <section class="panel">
+      <h2>Nodes</h2>
+      <div class="table-wrap">
+        <table id="nodes">
+          <thead>
+            <tr>
+              <th>Node</th><th>OS</th><th>Status</th><th>CPU</th><th>RAM (avail/total)</th>
+              <th>GPU</th><th>Power</th><th>Cluster-avail cores</th><th>Mode</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Tasks <span id="task-counts" class="muted"></span></h2>
+      <div class="table-wrap">
+        <table id="tasks">
+          <thead>
+            <tr>
+              <th>Task</th><th>Type</th><th>State</th><th>Node</th>
+              <th>Attempts</th><th>Batch</th><th>Result / Error</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span id="updated" class="muted"></span>
+    <span class="muted">auto-refresh 2s · <a href="/docs">API docs</a></span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

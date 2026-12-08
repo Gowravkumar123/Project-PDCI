@@ -1,0 +1,27 @@
+# Secrets & local config
+.env
+*.pem
+*.key
+*.crt
+
+# Local database & data
+*.db
+*.sqlite3
+pdci_data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

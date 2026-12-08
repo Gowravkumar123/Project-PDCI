@@ -1,0 +1,345 @@
+# PDCI — Personal Distributed Computing Infrastructure
+
+A cross-platform resource pool that turns the Windows and Linux computers you
+already own into a small private compute cluster. A central **controller**
+discovers machines, measures their resources, schedules typed jobs onto suitable
+**workers**, collects results, and recovers from worker failures — without
+pretending the machines are one physical computer.
+
+This repository implements the foundation described in the architecture
+blueprint: **roadmap phases 1–3 plus the proof-of-concept** (discovery,
+resource-aware scheduling, remote Python execution, a live dashboard, and
+failure recovery). See [What's built vs. out of scope](#whats-built-vs-out-of-scope).
+
+> The system runs a *process* on the remote machine that uses that machine's own
+> CPU and RAM. It does **not** merge separate laptops' RAM into one address
+> space. That is the practical, reliable model (blueprint §1).
+
+---
+
+## Contents
+
+- [Architecture](#architecture)
+- [Quickstart (single machine)](#quickstart-single-machine)
+- [Multi-machine / LAN setup](#multi-machine--lan-setup)
+- [Security & privacy model](#security--privacy-model)
+- [Configuration](#configuration)
+- [Scheduling](#scheduling)
+- [Task handlers](#task-handlers)
+- [Reliability & failure recovery](#reliability--failure-recovery)
+- [API surface](#api-surface)
+- [Proof-of-concept demo](#proof-of-concept-demo)
+- [Testing](#testing)
+- [What's built vs. out of scope](#whats-built-vs-out-of-scope)
+- [Project layout](#project-layout)
+
+---
+
+## Architecture
+
+Two planes, kept separate so a worker failure never takes down cluster
+management (blueprint §3):
+
+```
+          ┌─────────────────────────── Control plane ───────────────────────────┐
+          │  FastAPI controller                                                  │
+ client/  │   • node registry          • two-stage scheduler (eligibility+score) │
+ demo  ───▶   • telemetry ingestion     • atomic reservations                    │
+ dashboard│   • task lifecycle & audit  • stale-worker reaper / task recovery    │
+          │   • SQLite (default) or PostgreSQL · bearer-token auth               │
+          └───────────────▲───────────────────────────────┬─────────────────────┘
+                          │ register / heartbeat / results │ pull reserved tasks
+          ┌───────────────┴───────────────────────────────▼─────────────────────┐
+          │  Worker agent(s)  — execution plane                                  │
+          │   • psutil / NVML telemetry   • owner-protection modes               │
+          │   • typed task handlers run in a ProcessPoolExecutor (real cores)    │
+          │   • filesystem sandbox for file-reading jobs                         │
+          └──────────────────────────────────────────────────────────────────────┘
+```
+
+**Dispatch is pull-based:** the scheduler *reserves* a task onto the best node;
+the worker pulls tasks reserved for it, claims them, executes, and uploads
+results. This is firewall-friendly (workers only need outbound access to the
+controller) and avoids exposing an inbound command port on every machine.
+
+---
+
+## Quickstart (single machine)
+
+Requires **Python 3.11+**. From the project root:
+
+```powershell
+# 1. Install dependencies (into the interpreter you'll run with)
+python -m pip install -r requirements.txt
+
+# 2. Start the controller  (binds to 127.0.0.1:8080 by default)
+python -m pdci.controller.main
+#    Dashboard:  http://127.0.0.1:8080/        API docs: http://127.0.0.1:8080/docs
+
+# 3. In another terminal, start a worker
+python -m pdci.worker.main
+
+# 4. In a third terminal, run the proof-of-concept
+python demo/submit_tasks.py --task-type sleep --seconds 2 --tasks 12 --baseline
+```
+
+Open the dashboard to watch nodes, live resource bars, and tasks update every 2s.
+
+> **Note on compiled dependencies & Windows Application Control:** some machines
+> block loading compiled extension DLLs (SQLAlchemy, pydantic-core, psutil) from
+> a project-local `.venv`. If `import sqlalchemy` fails with *"An Application
+> Control policy has blocked this file"*, install into the base interpreter
+> (as above) rather than a venv, or add a venv exception to the policy.
+
+---
+
+## Multi-machine / LAN setup
+
+On the controller machine:
+
+```powershell
+$env:PDCI_AUTH_TOKEN = (python -c "import secrets;print(secrets.token_urlsafe(32))")
+$env:PDCI_HOST = "0.0.0.0"          # listen on the LAN
+# strongly recommended: terminate TLS (see Security below)
+python -m pdci.controller.main
+```
+
+On each worker machine (use the **same token**, point at the controller):
+
+```powershell
+$env:PDCI_WORKER_CONTROLLER_URL = "http://192.168.1.10:8080"
+$env:PDCI_WORKER_AUTH_TOKEN     = "<the token printed above>"
+python -m pdci.worker.main
+```
+
+Give the controller a DHCP reservation or stable hostname. Prefer 5/6 GHz Wi-Fi
+or Ethernet for the controller/storage host. Firewall the controller port to the
+LAN; **never expose it to the public internet** (blueprint §11).
+
+---
+
+## Security & privacy model
+
+Security and privacy are first-class here, not an afterthought. What the first
+build enforces today:
+
+| Control | Implementation |
+|---|---|
+| **No arbitrary code/shell** | Jobs are *typed*: a worker only runs a `task_type` it has a registered handler for. There is no endpoint that accepts shell commands or source code. |
+| **Authentication** | Every API call requires `Authorization: Bearer <token>`, compared in **constant time** (`hmac.compare_digest`) so the secret can't be timing-guessed. The token is never logged. |
+| **Fail-closed defaults** | Binds to **loopback** by default. The controller **refuses to start** on a non-loopback address while still using the built-in dev token, and warns when serving plaintext on a LAN. |
+| **Transport security** | Optional server **TLS** via `PDCI_TLS_CERTFILE`/`PDCI_TLS_KEYFILE`. Mutual TLS is the documented next step (see below). |
+| **Filesystem sandbox** | File-reading handlers (e.g. `pdf_metadata`) resolve every path and confine it to the worker's `data_dir`; absolute paths and `..` traversal that escape the sandbox are refused (`PermissionError`). |
+| **Least privilege (operational)** | Run the worker under a dedicated low-privilege local account; the ProcessPoolExecutor isolates each job in its own process. |
+| **Owner protection** | Per-machine policy caps CPU %, keeps a RAM reserve, can forbid GPU and battery use, and supports a hard **pause**. The scheduler treats these as *hard filters*, not hints. |
+| **Privacy of data** | The DB and `.env` are git-ignored. The controller logs node IDs and task types only — **not task payloads**. Keep secrets in `PDCI_AUTH_TOKEN`/env, not in code. |
+| **Audit trail** | Every task state transition is recorded in `task_events` (who/when/why), and resource history in `resource_usage_history`. |
+
+**Hardening roadmap (not yet implemented):** mutual TLS with per-worker
+revocable certificates, signed job payloads, per-user quotas/fairness, and
+optional container isolation per job. These are the blueprint §14 / Phase-6
+items; the current token+TLS+sandbox model is the first secure-by-default step,
+not the finish line. Do not expose this build to an untrusted network.
+
+---
+
+## Configuration
+
+All settings have safe defaults and are read from environment variables (or a
+local `.env`).
+
+**Controller** (`PDCI_` prefix):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PDCI_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN). |
+| `PDCI_PORT` | `8080` | Port. |
+| `PDCI_DATABASE_URL` | `sqlite:///./pdci.db` | Set a `postgresql+psycopg://…` URL for PostgreSQL. |
+| `PDCI_AUTH_TOKEN` | `pdci-dev-token` | Shared bearer token. **Change for anything shared.** |
+| `PDCI_TLS_CERTFILE` / `PDCI_TLS_KEYFILE` | — | Enable HTTPS. |
+| `PDCI_HEARTBEAT_INTERVAL_S` | `5` | Advised worker heartbeat cadence. |
+| `PDCI_STALE_AFTER_S` | `20` | Mark a worker *stale* past this. |
+| `PDCI_OFFLINE_AFTER_S` | `40` | Mark *offline* and recover its tasks past this. |
+| `PDCI_SCHEDULER_TICK_S` | `1.0` | Placement loop interval. |
+| `PDCI_W_CPU` … `PDCI_W_POWER` | see below | Scoring weights. |
+
+**Worker** (`PDCI_WORKER_` prefix):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PDCI_WORKER_CONTROLLER_URL` | `http://127.0.0.1:8080` | Controller base URL. |
+| `PDCI_WORKER_AUTH_TOKEN` | `pdci-dev-token` | Must match the controller. |
+| `PDCI_WORKER_MODE` | `idle` | `normal` / `idle` / `performance` / `paused`. |
+| `PDCI_WORKER_MAX_CPU_PERCENT` | `60` | Cap on cluster CPU usage. |
+| `PDCI_WORKER_MEMORY_RESERVE_MB` | `2048` | RAM always kept for the owner. |
+| `PDCI_WORKER_ALLOW_GPU` | `false` | Permit GPU jobs. |
+| `PDCI_WORKER_ALLOW_ON_BATTERY` | `false` | Permit work while on battery. |
+| `PDCI_WORKER_MAX_CONCURRENT_TASKS` | `0` | `0` ⇒ number of CPU cores. |
+| `PDCI_WORKER_DATA_DIR` | `./pdci_data` | Filesystem sandbox root for file jobs. |
+
+---
+
+## Scheduling
+
+Two stages (blueprint §8), in [`pdci/controller/scheduler.py`](pdci/controller/scheduler.py):
+
+**Stage A — eligibility filters (hard):** online & authenticated; not paused;
+OS/arch match; CPU/RAM (after owner reserve) / disk / GPU-VRAM sufficient;
+permitted power state; node advertises the task's handler.
+
+**Stage B — candidate scoring (0..1):** a weighted sum of normalised
+suitability —
+
+```
+score = 0.25·cpu + 0.25·memory + 0.15·gpu + 0.15·network + 0.10·locality + 0.10·power
+```
+
+(weights configurable). Hard requirements like "needs a GPU" are *filters*, not
+score bonuses. The best-scoring eligible node wins.
+
+**Reservations are atomic:** a process-wide lock serialises placement, reserved
+CPU/RAM/VRAM is tracked on the node so two tasks can't be promised the same
+capacity, and reservations are released on completion, cancellation, or
+confirmed worker loss.
+
+---
+
+## Task handlers
+
+A handler is a plain `(payload: dict) -> dict` registered with `@handler("name")`
+in [`pdci/worker/handlers.py`](pdci/worker/handlers.py). Workers advertise their
+handler names as capabilities; the controller only schedules a task to a worker
+that has the matching handler. Built-ins:
+
+- `echo` — returns the payload (connectivity check).
+- `sleep` — sleeps `payload["seconds"]` (scheduling/recovery demos).
+- `prime_count` — counts primes ≤ `payload["n"]` (CPU-bound benchmark).
+- `pdf_metadata` — page count + title/author from a PDF **inside the sandbox**
+  (needs `pypdf`; the blueprint's PoC workload).
+
+Add your own by writing a function and decorating it — no controller changes
+needed; restart the worker and the new capability is advertised on registration.
+
+---
+
+## Reliability & failure recovery
+
+Durable task states: `submitted → queued → reserved → running → succeeded`, with
+`checkpointed`, `failed`, `cancelled`, `interrupted` as needed.
+
+- **Retries:** a failed task is requeued until `max_retries` is exhausted.
+- **Worker loss:** the reaper marks a silent worker offline after
+  `PDCI_OFFLINE_AFTER_S`, releases its reservations, and requeues its
+  `reserved`/`running` tasks as `interrupted → queued`.
+- **No duplicated results:** a result for an already-terminal task is ignored,
+  and `idempotency_key` dedupes resubmissions — so recovered tasks complete
+  **exactly once**.
+- **Durability:** task inputs/outputs and the audit trail live in the DB, not
+  only on a worker's temporary disk.
+
+This was verified live (see below) and in the unit tests.
+
+---
+
+## API surface
+
+All under `/api/v1`, all require the bearer token (blueprint §16):
+
+```
+POST /nodes/register            GET  /nodes                 GET  /resources/available
+POST /nodes/heartbeat           GET  /cluster/summary
+POST /tasks                     GET  /tasks/{id}            GET  /tasks?state=&batch_id=
+POST /tasks/{id}/cancel
+GET  /workers/{id}              GET  /workers/{id}/tasks     ← worker pulls reserved tasks
+POST /tasks/{id}/claim          POST /tasks/{id}/result      ← worker claims / reports
+```
+
+Interactive docs at `/docs`. Health at `/healthz` (no auth).
+
+---
+
+## Proof-of-concept demo
+
+`demo/submit_tasks.py` submits a batch, watches it run across workers, and can
+compare against single-machine serial execution:
+
+```powershell
+# CPU benchmark
+python demo/submit_tasks.py --task-type prime_count --n 2000000 --tasks 48 --baseline
+# Predictable parallel work (good on constrained hosts)
+python demo/submit_tasks.py --task-type sleep --seconds 2 --tasks 12 --baseline
+```
+
+**Measured on this machine** (one 8-core laptop, on battery, CPU-capped to ~4.6
+cluster cores — a deliberately constrained host):
+
+- 12 × `sleep(2s)`: **distributed 10.2s vs serial 24.3s → 2.38× speedup**, all
+  12 succeeded.
+- **Live failure recovery:** 6 × `sleep(20s)` submitted; with 4 running the
+  worker was killed; the reaper requeued all 4 stranded tasks; a new worker
+  drained the batch to **6 succeeded, 0 failed — exactly once** (no duplicates).
+
+> Success is *not* a big combined-RAM number. Success is correct output, useful
+> speedup, bounded resource use, and reliable recovery (blueprint §18). Tiny,
+> chatty jobs lose to orchestration overhead — size tasks accordingly.
+
+---
+
+## Testing
+
+```powershell
+python -m pytest -q
+```
+
+20 tests cover scheduler eligibility/scoring/capacity, atomic reservations, the
+full task flow via the API, auth enforcement, retries, worker-loss recovery, the
+no-duplicate guarantee, and idempotency.
+
+---
+
+## What's built vs. out of scope
+
+**Built (phases 1–3 + PoC):** FastAPI controller, data model & persistence,
+worker agent with psutil/NVML telemetry, owner-protection modes, two-stage
+resource-aware scheduler with atomic reservations, typed Python execution across
+real cores, pull-based dispatch, stale-worker recovery, bearer-token auth +
+constant-time compare + fail-closed binding + optional TLS + filesystem sandbox,
+live dashboard, and the proof-of-concept driver.
+
+**Out of scope for this build (by decision / later phases):**
+
+- **Dask** — explicitly excluded for now (per project direction). The native
+  process-pool runtime covers the current parallel workloads; a Dask adapter can
+  be added later behind the same scheduler without disturbing it.
+- Remote GPU/LLM serving endpoints (Ollama/vLLM).
+- SMB/NFS or S3-compatible shared storage.
+- Mutual TLS, signed payloads, per-user quotas/fairness, container-per-job
+  isolation (the Phase-6 hardening set).
+- Prometheus/Grafana (the DB already records resource history and task events).
+- Kubernetes (intentionally avoided for a small personal cluster).
+
+---
+
+## Project layout
+
+```
+pdci/
+  config.py            # controller & worker settings (env-driven)
+  protocol.py          # shared wire protocol (Pydantic models)
+  controller/
+    app.py  main.py    # FastAPI factory + entrypoint (fail-closed, TLS)
+    api.py             # HTTP endpoints
+    models.py db.py    # SQLAlchemy ORM + engine/session
+    scheduler.py       # eligibility filters + scoring + reservations
+    services.py        # registry, task lifecycle, recovery, views
+    background.py      # scheduler tick + stale-worker reaper
+    security.py        # bearer-token auth (constant-time)
+    static/            # dashboard (index.html, app.js, styles.css)
+  worker/
+    agent.py  main.py  # lifecycle, heartbeat, pull/claim/execute/report
+    collectors.py      # psutil / NVML telemetry
+    handlers.py        # typed task handlers (+ sandbox)
+demo/submit_tasks.py   # proof-of-concept driver
+tests/                 # pytest suite
+scripts/               # run-controller.ps1 / run-worker.ps1
+```
