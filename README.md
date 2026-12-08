@@ -165,6 +165,9 @@ controller and worker read `.env` from their working directory.
   sudo systemctl daemon-reload && sudo systemctl enable --now pdci-worker
   ```
 - **Windows (Task Scheduler or NSSM):** see [`deploy/WINDOWS.md`](deploy/WINDOWS.md).
+- **Cloud (Hetzner VPS):** full runbook in [`deploy/HETZNER.md`](deploy/HETZNER.md) —
+  controller on the server, workers connect outbound; private Tailscale overlay
+  (recommended) or public HTTPS via nginx + Let's Encrypt.
 
 **Minimum to join a cluster from a new machine:** install PDCI, set
 `PDCI_WORKER_CONTROLLER_URL` to the controller and `PDCI_WORKER_AUTH_TOKEN` to
