@@ -25,6 +25,7 @@ dependencies = [
 [project.optional-dependencies]
 gpu = ["pynvml>=11.5"]              # NVIDIA GPU telemetry
 pdf = ["pypdf>=4.0"]               # pdf_metadata task handler
+images = ["pillow>=10.0"]          # image_thumbnail task handler
 postgres = ["psycopg[binary]>=3"] # PostgreSQL backend
 dev = ["pytest>=8.0"]
 

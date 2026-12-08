@@ -174,6 +174,37 @@ controller and worker read `.env` from their working directory.
 the shared token, then run `pdci-worker`. It registers itself and appears on the
 dashboard within a few seconds.
 
+### Standalone worker executable (no Python needed)
+
+For a laptop with no Python installed, build a single `.exe` that anyone can
+double-click to join the pool. On a build machine (with Python) run:
+
+```powershell
+python -m pip install pyinstaller
+./packaging/build-worker-exe.ps1          # -> dist/pdci-worker.exe
+```
+
+Hand `dist/pdci-worker.exe` to the other person. On first run it asks for the
+**controller URL** and **token** once, saves them to `pdci-worker.ini` next to
+the exe, and then runs as a worker (a console window shows its heartbeats). To
+pre-seed it silently, drop a `pdci-worker.ini` beside the exe:
+
+```ini
+[worker]
+controller_url = http://10.20.0.3:8008
+auth_token = your-shared-token
+mode = idle
+memory_reserve_mb = 2048
+allow_on_battery = false
+```
+
+Opening the dashboard in a browser only lets a machine *control* the cluster —
+running this exe (or `pdci-worker`) is what makes it *contribute* compute.
+
+> Opening it isn't "connecting a worker": the dashboard's green **connected**
+> badge means the browser reached the controller, not that a worker joined.
+> Watch **Nodes online** / the node's **status** for worker state.
+
 ### Running the controller with uvicorn
 
 The controller **is** an ASGI app, so you can run it with uvicorn directly
@@ -343,14 +374,31 @@ in [`pdci/worker/handlers.py`](pdci/worker/handlers.py). Workers advertise their
 handler names as capabilities; the controller only schedules a task to a worker
 that has the matching handler. Built-ins:
 
+*Demos / benchmarks:*
 - `echo` — returns the payload (connectivity check).
 - `sleep` — sleeps `payload["seconds"]` (scheduling/recovery demos).
 - `prime_count` — counts primes ≤ `payload["n"]` (CPU-bound benchmark).
-- `pdf_metadata` — page count + title/author from a PDF **inside the sandbox**
-  (needs `pypdf`; the blueprint's PoC workload).
+
+*Useful task pack (real workloads):*
+- `http_fetch` — GET a URL, report status/size/title (bulk link-checking, light scraping).
+- `hash_file` — checksum a sandbox file (dedup / integrity).
+- `word_count` — line/word/char counts of a text file.
+- `csv_stats` — row count + per-numeric-column sum/min/max/mean of a CSV.
+- `gzip_file` — compress a sandbox file, report the ratio.
+- `pdf_metadata` — page count + title/author from a PDF (needs the `pdf` extra).
+- `image_thumbnail` — thumbnail an image (needs the `images` extra).
+
+File handlers confine every path to the worker's sandbox dir; `http_fetch` caps
+the bytes it reads.
 
 Add your own by writing a function and decorating it — no controller changes
-needed; restart the worker and the new capability is advertised on registration.
+needed; restart the worker and the new capability is advertised on registration:
+
+```python
+@handler("my_task")
+def _my_task(payload: dict) -> dict:
+    return {"result": do_work(payload["input"]) }
+```
 
 ---
 
@@ -438,9 +486,11 @@ modes with live **pause/resume**, two-stage resource-aware scheduler with atomic
 reservations, typed Python execution across real cores, pull-based dispatch,
 stale-worker recovery, bearer-token auth + constant-time compare + fail-closed
 binding + optional TLS + filesystem sandbox, an **interactive dashboard**
-(submit/cancel/pause/resume), a **`pdci` CLI**, **pip-installable** packaging
-with console entry points, systemd/Windows service templates, and the
-proof-of-concept driver.
+(submit/cancel/pause/resume), a **`pdci` CLI**, a **useful task pack**
+(http_fetch, hash_file, word_count, csv_stats, gzip_file, pdf_metadata,
+image_thumbnail), **pip-installable** packaging with console entry points, a
+**standalone worker `.exe`** build (PyInstaller), systemd/Windows service
+templates, and the proof-of-concept driver.
 
 **Out of scope for this build (by decision / later phases):**
 
@@ -476,10 +526,12 @@ pdci/
     static/            # interactive dashboard (index.html, app.js, styles.css)
   worker/
     agent.py  main.py  # lifecycle, heartbeat, pull/claim/execute/report, directives
+    launcher.py        # standalone-exe entry: prompts for URL/token, saves ini
     collectors.py      # psutil / NVML telemetry
-    handlers.py        # typed task handlers (+ sandbox)
+    handlers.py        # typed task handlers + useful task pack (+ sandbox)
 demo/submit_tasks.py   # proof-of-concept driver
-deploy/                # .env.example, systemd units, Windows service guide
+deploy/                # .env.example, systemd units, Windows/Hetzner guides
+packaging/             # PyInstaller entry + build-worker-exe.ps1
 tests/                 # pytest suite
 scripts/               # run-controller.ps1 / run-worker.ps1
 ```

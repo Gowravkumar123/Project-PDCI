@@ -9,6 +9,12 @@
 *.sqlite3
 pdci_data/
 
+# Worker exe per-machine config (may contain the token)
+pdci-worker.ini
+
+# PyInstaller
+*.spec
+
 # Python
 __pycache__/
 *.py[cod]

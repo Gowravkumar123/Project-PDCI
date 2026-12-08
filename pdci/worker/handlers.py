@@ -11,9 +11,13 @@ Add your own handlers with the ``@handler`` decorator.
 
 from __future__ import annotations
 
+import csv as _csv
+import gzip
+import hashlib
 import math
 import os
 import platform
+import shutil
 import time
 from collections.abc import Callable
 
@@ -131,3 +135,199 @@ def _pdf_metadata(payload: dict) -> dict:
         "author": str(meta.get("/Author", "")) if meta else "",
         "host": platform.node(),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Useful task pack  (real workloads, not demos)
+#
+# These keep the typed-job security model: each is an explicit, reviewed
+# function. File handlers confine paths to the worker sandbox; the network
+# handler caps what it reads. Add your own alongside them.
+# --------------------------------------------------------------------------- #
+@handler("http_fetch")
+def _http_fetch(payload: dict) -> dict:
+    """Fetch a URL and report status/size/title. Good for bulk link-checking or
+    lightweight scraping fanned out across machines.
+
+    payload: {"url": str, "timeout"?: float, "max_bytes"?: int}
+    Note: fetches run from the worker's network. On a private cluster that is
+    fine; do not expose this to untrusted submitters (SSRF to internal hosts).
+    """
+    import re
+    import httpx
+
+    url = payload.get("url")
+    if not url:
+        raise ValueError("http_fetch requires 'url'")
+    timeout = float(payload.get("timeout", 15.0))
+    max_bytes = int(payload.get("max_bytes", 2_000_000))
+
+    t0 = time.time()
+    with httpx.Client(follow_redirects=True, timeout=timeout) as c:
+        r = c.get(url)
+        content = r.content[:max_bytes]
+    elapsed_ms = round((time.time() - t0) * 1000, 1)
+
+    title = ""
+    ctype = r.headers.get("content-type", "")
+    if "html" in ctype.lower():
+        m = re.search(rb"<title[^>]*>(.*?)</title>", content, re.I | re.S)
+        if m:
+            title = m.group(1).decode("utf-8", "replace").strip()[:200]
+
+    return {
+        "url": str(r.url),
+        "status": r.status_code,
+        "ok": r.is_success,
+        "bytes": len(content),
+        "content_type": ctype,
+        "title": title,
+        "elapsed_ms": elapsed_ms,
+        "host": platform.node(),
+    }
+
+
+@handler("hash_file")
+def _hash_file(payload: dict) -> dict:
+    """Compute a checksum of a file in the sandbox (dedup / integrity checks).
+
+    payload: {"path": str, "algo"?: "sha256"|"md5"|...}
+    """
+    path = payload.get("path")
+    if not path:
+        raise ValueError("hash_file requires 'path'")
+    algo = str(payload.get("algo", "sha256"))
+    real = resolve_in_sandbox(str(path))
+    try:
+        h = hashlib.new(algo)
+    except ValueError as exc:
+        raise ValueError(f"unknown hash algorithm {algo!r}") from exc
+
+    size = 0
+    with open(real, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+            size += len(chunk)
+    return {"path": real, "algo": algo, "digest": h.hexdigest(), "bytes": size,
+            "host": platform.node()}
+
+
+@handler("word_count")
+def _word_count(payload: dict) -> dict:
+    """Count lines/words/characters in a text file in the sandbox.
+
+    payload: {"path": str, "encoding"?: str}
+    """
+    path = payload.get("path")
+    if not path:
+        raise ValueError("word_count requires 'path'")
+    real = resolve_in_sandbox(str(path))
+    enc = str(payload.get("encoding", "utf-8"))
+    lines = words = chars = 0
+    with open(real, "r", encoding=enc, errors="replace") as f:
+        for line in f:
+            lines += 1
+            words += len(line.split())
+            chars += len(line)
+    return {"path": real, "lines": lines, "words": words, "chars": chars,
+            "host": platform.node()}
+
+
+@handler("csv_stats")
+def _csv_stats(payload: dict) -> dict:
+    """Summarise a CSV in the sandbox: row count, columns, and numeric stats.
+
+    payload: {"path": str, "column"?: str, "delimiter"?: str}
+    If 'column' is given, stats are only for that column; otherwise every column
+    that is fully numeric is summarised.
+    """
+    path = payload.get("path")
+    if not path:
+        raise ValueError("csv_stats requires 'path'")
+    real = resolve_in_sandbox(str(path))
+    delim = str(payload.get("delimiter", ","))
+    want = payload.get("column")
+
+    rows = 0
+    numeric: dict[str, list[float]] = {}
+    non_numeric: set[str] = set()
+    headers: list[str] = []
+    with open(real, "r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = _csv.DictReader(f, delimiter=delim)
+        headers = reader.fieldnames or []
+        cols = [want] if want else headers
+        for row in reader:
+            rows += 1
+            for col in cols:
+                if col is None or col in non_numeric:
+                    continue
+                val = (row.get(col) or "").strip()
+                if val == "":
+                    continue
+                try:
+                    numeric.setdefault(col, []).append(float(val))
+                except ValueError:
+                    non_numeric.add(col)
+                    numeric.pop(col, None)
+
+    stats = {}
+    for col, vals in numeric.items():
+        if not vals:
+            continue
+        n = len(vals)
+        stats[col] = {
+            "count": n,
+            "sum": round(sum(vals), 6),
+            "min": min(vals),
+            "max": max(vals),
+            "mean": round(sum(vals) / n, 6),
+        }
+    return {"path": real, "rows": rows, "columns": headers, "numeric_stats": stats,
+            "host": platform.node()}
+
+
+@handler("gzip_file")
+def _gzip_file(payload: dict) -> dict:
+    """Gzip-compress a file in the sandbox; report the compression ratio.
+
+    payload: {"path": str}  ->  writes <path>.gz
+    """
+    path = payload.get("path")
+    if not path:
+        raise ValueError("gzip_file requires 'path'")
+    real = resolve_in_sandbox(str(path))
+    out = real + ".gz"
+    with open(real, "rb") as src, gzip.open(out, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    before = os.path.getsize(real)
+    after = os.path.getsize(out)
+    return {"path": real, "output": out, "bytes_in": before, "bytes_out": after,
+            "ratio": round(after / before, 4) if before else 0.0,
+            "host": platform.node()}
+
+
+@handler("image_thumbnail")
+def _image_thumbnail(payload: dict) -> dict:
+    """Make a thumbnail of an image in the sandbox (bulk image processing).
+
+    payload: {"path": str, "size"?: [w, h]}. Requires Pillow (install the
+    'images' extra); degrades to a clear error if it is missing.
+    """
+    path = payload.get("path")
+    if not path:
+        raise ValueError("image_thumbnail requires 'path'")
+    real = resolve_in_sandbox(str(path))
+    size = payload.get("size", [256, 256])
+    try:
+        from PIL import Image
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("Pillow not installed; `pip install pillow`") from exc
+
+    with Image.open(real) as img:
+        img.thumbnail((int(size[0]), int(size[1])))
+        stem, _ext = os.path.splitext(real)
+        out = f"{stem}.thumb.png"
+        img.save(out, "PNG")
+        w, h = img.size
+    return {"path": real, "output": out, "width": w, "height": h,
+            "host": platform.node()}
