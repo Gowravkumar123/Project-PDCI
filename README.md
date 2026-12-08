@@ -171,6 +171,48 @@ controller and worker read `.env` from their working directory.
 the shared token, then run `pdci-worker`. It registers itself and appears on the
 dashboard within a few seconds.
 
+### Running the controller with uvicorn
+
+The controller **is** an ASGI app, so you can run it with uvicorn directly
+instead of the `pdci-controller` wrapper. Two equivalent targets:
+
+```bash
+# Ready-made app instance (recommended for servers):
+uvicorn pdci.asgi:app --host 0.0.0.0 --port 8080
+
+# Or the app factory:
+uvicorn pdci.controller.app:create_app --factory --host 0.0.0.0 --port 8080
+
+# Local development with auto-reload:
+uvicorn pdci.asgi:app --reload --port 8080
+
+# With TLS (uvicorn terminates it):
+uvicorn pdci.asgi:app --host 0.0.0.0 --port 8443 \
+  --ssl-certfile /etc/pdci/server.crt --ssl-keyfile /etc/pdci/server.key
+
+# Behind a reverse proxy that terminates TLS:
+uvicorn pdci.asgi:app --host 127.0.0.1 --port 8080 --proxy-headers
+```
+
+Gunicorn works too: `gunicorn pdci.asgi:app -k uvicorn.workers.UvicornWorker -w 1 -b 0.0.0.0:8080`.
+
+Three things to know when launching this way:
+
+1. **Run a single worker process** (uvicorn's default; `-w 1` for gunicorn). The
+   scheduler and stale-worker reaper run **in-process**, so multiple server
+   workers would each start a scheduler and double-schedule tasks. Scale HTTP
+   capacity with a reverse proxy, not with more workers.
+2. **Binding and TLS come from the uvicorn flags here**, not from `PDCI_HOST` /
+   `PDCI_TLS_*`. The binding-aware fail-closed check only runs via
+   `pdci-controller` / `python -m pdci.controller.main`, so **set a strong
+   `PDCI_AUTH_TOKEN` yourself** before exposing the port. (Everything else —
+   DB, timings, scoring weights — is still read from the environment.)
+3. **The worker is not a uvicorn app.** Run it as its own process
+   (`pdci-worker` / `python -m pdci.worker.main`) on each participating machine.
+
+For a managed service, point the systemd `ExecStart` (or an NSSM/Task-Scheduler
+command) at either `pdci-controller` or a `uvicorn pdci.asgi:app …` line above.
+
 ---
 
 ## Interacting: dashboard & CLI

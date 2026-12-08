@@ -26,6 +26,14 @@ def create_app(settings: ControllerSettings | None = None) -> FastAPI:
     init_engine(settings.database_url)
     security.configure(settings)
 
+    # Warn on any launch path (uvicorn/gunicorn CLI included). The binding-aware
+    # fail-closed check lives in controller.main for the `pdci-controller` path.
+    if settings.auth_token == security.DEFAULT_DEV_TOKEN:
+        log.warning(
+            "Using the built-in DEV auth token - set PDCI_AUTH_TOKEN before "
+            "exposing PDCI on a network."
+        )
+
     loops = BackgroundLoops(settings)
 
     @asynccontextmanager
