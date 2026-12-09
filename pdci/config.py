@@ -136,6 +136,18 @@ class WorkerSettings(BaseSettings):
     model_default: str = ""                  # default model name when a task omits it
     model_timeout_s: float = 120.0
 
+    # Shared storage (blueprint section 13).
+    # A network share (SMB/NFS) every worker mounts at the same path; files under
+    # it are reachable by file handlers in addition to the local sandbox.
+    shared_dir: str = ""
+    # S3-compatible object store for durable artifacts; enables s3_* handlers.
+    enable_s3: bool = False
+    s3_endpoint_url: str = ""                 # e.g. http://minio:9000 ; empty => AWS S3
+    s3_region: str = ""
+    s3_access_key_id: str = ""
+    s3_secret_access_key: str = ""
+    s3_bucket: str = ""                       # default bucket when a task omits it
+
     # Filesystem sandbox for handlers that read files (e.g. pdf_metadata).
     # Any path a task references must resolve inside this directory; anything
     # outside is refused. This enforces the blueprint's "restrict each job's

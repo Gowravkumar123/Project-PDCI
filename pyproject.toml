@@ -28,6 +28,7 @@ pdf = ["pypdf>=4.0"]               # pdf_metadata task handler
 images = ["pillow>=10.0"]          # image_thumbnail task handler
 postgres = ["psycopg[binary]>=3"] # PostgreSQL backend
 redis = ["redis>=5.0"]             # shared directives / cache (multi-process)
+s3 = ["boto3>=1.34"]               # S3-compatible object storage (s3_* handlers)
 dev = ["pytest>=8.0"]
 
 [project.scripts]

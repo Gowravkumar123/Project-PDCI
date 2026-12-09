@@ -358,6 +358,26 @@ curl -X POST -H "Authorization: Bearer $PDCI_AUTH_TOKEN" -H "Content-Type: appli
 
 ---
 
+## Shared storage
+
+Give the cluster shared inputs/outputs and durable artifacts (blueprint §13), so
+any worker can run a task regardless of which machine holds the data:
+
+- **Shared filesystem (SMB/NFS):** mount a NAS on every worker and set
+  `PDCI_WORKER_SHARED_DIR`; file handlers may then read/write under it (in
+  addition to the local sandbox), while anything outside both roots stays refused.
+- **S3-compatible object store (MinIO/AWS/B2):** a worker with
+  `PDCI_WORKER_ENABLE_S3=true` advertises `s3_get` / `s3_put` / `s3_list` /
+  `s3_stat` for durable artifacts and large immutable inputs. Local paths stay
+  sandboxed; credentials come from `PDCI_WORKER_S3_*` and are never logged.
+- **Volume registry:** `PUT /storage/volumes/{name}` records the SMB/NFS shares
+  and S3 buckets in use so people and agents can discover them.
+
+Full guide (NFS/SMB mounts, MinIO setup, a get→process→put pipeline):
+[`deploy/STORAGE.md`](deploy/STORAGE.md).
+
+---
+
 ## Configuration
 
 All settings have safe defaults and are read from environment variables (or a
@@ -503,6 +523,7 @@ GET  /auth/config (public)      POST /auth/login             GET /auth/me (A) �
 GET  /metrics (A*)              GET  /nodes/{id}/history (A)  ← Prometheus + usage history
 POST /tasks/{id}/checkpoint (N) GET /tasks/{id}/checkpoints (A) ← resume long/batch work
 POST /ai/generate (A)                                         ← run a prompt on a GPU/model worker
+GET  /storage/volumes (A)  PUT/DELETE /storage/volumes/{name} (A) ← shared-storage registry
 ```
 *`/metrics` is admin-only unless `PDCI_METRICS_PUBLIC=true`.
 

@@ -191,6 +191,24 @@ class WorkerPermission(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 
+class StorageVolume(Base):
+    """Registry of shared storage the cluster can use (blueprint §13/§15).
+
+    Informational: an admin records the SMB/NFS shares and S3 buckets available so
+    users and agents know where durable inputs/outputs live. PDCI does not mount
+    them for you - workers mount shares and set PDCI_WORKER_SHARED_DIR / S3 env.
+    """
+
+    __tablename__ = "storage_volumes"
+
+    name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16))        # smb | nfs | s3 | local
+    location: Mapped[str] = mapped_column(String(512))   # UNC path, mount, or s3://bucket
+    note: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
 class AuditLog(Base):
     """Append-only, tamper-evident audit trail (blueprint section 14).
 

@@ -174,6 +174,19 @@ class CheckpointRequest(BaseModel):
     location: Optional[str] = None
 
 
+class StorageVolumeUpsert(BaseModel):
+    kind: str            # smb | nfs | s3 | local
+    location: str        # UNC path, mount point, or s3://bucket
+    note: str = ""
+
+
+class StorageVolumeView(BaseModel):
+    name: str
+    kind: str
+    location: str
+    note: str = ""
+
+
 class AiGenerateRequest(BaseModel):
     """Submit a text-generation job to a GPU/model worker and wait for the result."""
 

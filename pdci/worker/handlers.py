@@ -93,21 +93,37 @@ def _data_dir() -> str:
     return os.path.realpath(os.environ.get("PDCI_WORKER_DATA_DIR", "./pdci_data"))
 
 
+def _allowed_roots() -> list[str]:
+    """Directories a task may touch: the local sandbox, plus an optional shared
+    storage mount (an SMB/NFS share every worker mounts at the same place), so
+    inputs/outputs can live on a NAS and any worker can reach them."""
+    roots = [_data_dir()]
+    shared = os.environ.get("PDCI_WORKER_SHARED_DIR", "").strip()
+    if shared:
+        roots.append(os.path.realpath(shared))
+    return roots
+
+
 def resolve_in_sandbox(path: str) -> str:
-    """Resolve ``path`` and confine it to the worker data dir.
+    """Resolve ``path`` and confine it to the worker data dir (or the shared mount).
 
     Relative paths are taken relative to the data dir. Absolute paths and any
-    ``..`` traversal are allowed only if they still resolve inside the sandbox.
-    Raises ``PermissionError`` otherwise. This enforces the blueprint's
+    ``..`` traversal are allowed only if they still resolve inside an allowed
+    root. Raises ``PermissionError`` otherwise. This enforces the blueprint's
     "restrict each job's filesystem access" rule so a task cannot read arbitrary
     files on the owner's machine.
     """
-    base = _data_dir()
+    roots = _allowed_roots()
+    base = roots[0]
     candidate = path if os.path.isabs(path) else os.path.join(base, path)
     real = os.path.realpath(candidate)
-    if os.path.commonpath([base, real]) != base:
-        raise PermissionError(f"path escapes worker sandbox: {path!r}")
-    return real
+    for root in roots:
+        try:
+            if os.path.commonpath([root, real]) == root:
+                return real
+        except ValueError:
+            continue  # e.g. different drive on Windows
+    raise PermissionError(f"path escapes worker sandbox/shared storage: {path!r}")
 
 
 @handler("pdf_metadata")
@@ -356,3 +372,31 @@ if _llm_enabled():
     @handler("llm_models")
     def _llm_models(payload: dict) -> dict:
         return _llm.list_models(payload)
+
+
+# --------------------------------------------------------------------------- #
+# S3-compatible object storage (blueprint §13), registered only when the worker
+# opts in (PDCI_WORKER_ENABLE_S3) and has boto3 + credentials configured.
+# --------------------------------------------------------------------------- #
+def _s3_enabled() -> bool:
+    return os.environ.get("PDCI_WORKER_ENABLE_S3", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+if _s3_enabled():
+    from . import objectstore as _obj
+
+    @handler("s3_get")
+    def _s3_get(payload: dict) -> dict:
+        return _obj.get(payload)
+
+    @handler("s3_put")
+    def _s3_put(payload: dict) -> dict:
+        return _obj.put(payload)
+
+    @handler("s3_list")
+    def _s3_list(payload: dict) -> dict:
+        return _obj.list_objects(payload)
+
+    @handler("s3_stat")
+    def _s3_stat(payload: dict) -> dict:
+        return _obj.stat(payload)

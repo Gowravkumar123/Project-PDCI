@@ -28,6 +28,8 @@ from ..protocol import (
     CheckpointRequest,
     LoginRequest,
     LoginResponse,
+    StorageVolumeUpsert,
+    StorageVolumeView,
     TaskRequirements,
     TaskState,
     TaskSubmission,
@@ -36,7 +38,15 @@ from ..protocol import (
     WorkerPermissionView,
 )
 from .db import get_session, session_scope
-from .models import AuditLog, Node, ResourceUsageHistory, Task, TaskCheckpoint, WorkerPermission
+from .models import (
+    AuditLog,
+    Node,
+    ResourceUsageHistory,
+    StorageVolume,
+    Task,
+    TaskCheckpoint,
+    WorkerPermission,
+)
 from .scheduler import effective_available, node_online
 from . import audit, directives, metrics, security, services
 from .security import assert_identity, require_admin, require_enrollment, require_node
@@ -481,6 +491,50 @@ def list_audit(
 def verify_audit(session: Session = Depends(get_session)):
     """Recompute the audit hash chain and report whether it is intact."""
     return audit.verify(session)
+
+
+# --------------------------------------------------------------------------- #
+# Shared storage registry (blueprint §13/§15)
+# --------------------------------------------------------------------------- #
+_STORAGE_KINDS = {"smb", "nfs", "s3", "local"}
+
+
+@router.get("/storage/volumes", tags=["storage"], dependencies=_admin)
+def list_storage(session: Session = Depends(get_session)):
+    rows = session.execute(select(StorageVolume).order_by(StorageVolume.name)).scalars().all()
+    return {
+        "volumes": [
+            {"name": v.name, "kind": v.kind, "location": v.location, "note": v.note}
+            for v in rows
+        ]
+    }
+
+
+@router.put("/storage/volumes/{name}", response_model=StorageVolumeView, tags=["storage"], dependencies=_admin)
+def upsert_storage(name: str, body: StorageVolumeUpsert, session: Session = Depends(get_session)):
+    """Register (or update) a shared storage volume the cluster can use."""
+    if body.kind not in _STORAGE_KINDS:
+        raise HTTPException(status_code=422, detail=f"kind must be one of {sorted(_STORAGE_KINDS)}")
+    vol = session.get(StorageVolume, name)
+    if vol is None:
+        vol = StorageVolume(name=name)
+        session.add(vol)
+    vol.kind = body.kind
+    vol.location = body.location
+    vol.note = body.note
+    session.flush()
+    audit.record(session, actor="admin", action="storage_upsert", detail={"name": name, "kind": body.kind})
+    return StorageVolumeView(name=name, kind=vol.kind, location=vol.location, note=vol.note)
+
+
+@router.delete("/storage/volumes/{name}", tags=["storage"], dependencies=_admin)
+def delete_storage(name: str, session: Session = Depends(get_session)):
+    vol = session.get(StorageVolume, name)
+    if vol is None:
+        raise HTTPException(status_code=404, detail="volume not found")
+    session.delete(vol)
+    audit.record(session, actor="admin", action="storage_delete", detail={"name": name})
+    return {"name": name, "deleted": True}
 
 
 # --------------------------------------------------------------------------- #
