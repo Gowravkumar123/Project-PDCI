@@ -24,16 +24,18 @@ from ..protocol import (
     ResourceSnapshot,
     TaskClaim,
     TaskResult,
+    AiGenerateRequest,
     CheckpointRequest,
     LoginRequest,
     LoginResponse,
+    TaskRequirements,
     TaskState,
     TaskSubmission,
     TaskView,
     WorkerPermissionUpdate,
     WorkerPermissionView,
 )
-from .db import get_session
+from .db import get_session, session_scope
 from .models import AuditLog, Node, ResourceUsageHistory, Task, TaskCheckpoint, WorkerPermission
 from .scheduler import effective_available, node_online
 from . import audit, directives, metrics, security, services
@@ -568,6 +570,66 @@ def post_checkpoint(
         detail={"location": body.location},
     )
     return {"task_id": task_id, "saved": True}
+
+
+# --------------------------------------------------------------------------- #
+# Remote GPU / model serving (blueprint section 10)
+# --------------------------------------------------------------------------- #
+@router.post("/ai/generate", tags=["ai"], dependencies=_admin)
+def ai_generate(body: AiGenerateRequest, settings: ControllerSettings = Depends(get_settings)):
+    """Run a text-generation job on a GPU/model worker and wait for the result.
+
+    Submits a typed ``llm_generate`` task (routed by the scheduler to a worker that
+    advertises a model backend) and polls until it finishes or ``timeout_s`` elapses.
+    For fire-and-forget use, POST ``/tasks`` with ``task_type="llm_generate"`` instead.
+    """
+    import time as _time
+
+    sub = TaskSubmission(
+        task_type="llm_generate",
+        payload={
+            "prompt": body.prompt,
+            "model": body.model,
+            "system": body.system,
+            "max_tokens": body.max_tokens,
+            "temperature": body.temperature,
+        },
+        requirements=TaskRequirements(
+            cpu_cores=body.cpu_cores,
+            memory_mb=body.memory_mb,
+            requires_gpu=body.require_gpu,
+            gpu_vram_mb=body.gpu_vram_mb,
+            prefers_node=body.prefers_node,
+        ),
+        priority=50,
+    )
+    with session_scope() as s:
+        task = services.submit_task(s, sub)
+        task_id = task.task_id
+
+    deadline = _time.time() + max(1.0, min(body.timeout_s, 600.0))
+    terminal = {s.value for s in (TaskState.succeeded, TaskState.failed, TaskState.cancelled)}
+    while _time.time() < deadline:
+        with session_scope() as s:
+            t = s.get(Task, task_id)
+            state = t.state
+            result = t.result
+            error = t.error
+            node = t.assigned_node_id
+        if state in terminal:
+            if state == TaskState.succeeded.value:
+                return {"task_id": task_id, "state": state, "node": node, "result": result}
+            raise HTTPException(status_code=502, detail={"task_id": task_id, "state": state, "error": error})
+        _time.sleep(0.25)
+
+    raise HTTPException(
+        status_code=504,
+        detail={
+            "task_id": task_id,
+            "state": "pending",
+            "message": "timed out waiting for a GPU/model worker; poll GET /tasks/{id} for the result",
+        },
+    )
 
 
 @router.get("/tasks/{task_id}/checkpoints", tags=["tasks"], dependencies=_admin)

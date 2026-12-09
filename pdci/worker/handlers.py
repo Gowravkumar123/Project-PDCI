@@ -331,3 +331,28 @@ def _image_thumbnail(payload: dict) -> dict:
         w, h = img.size
     return {"path": real, "output": out, "width": w, "height": h,
             "host": platform.node()}
+
+
+# --------------------------------------------------------------------------- #
+# Remote GPU / model serving (blueprint section 10). Registered only when the
+# worker opts in (PDCI_WORKER_ENABLE_LLM) so non-GPU workers never advertise -
+# and so never get scheduled - LLM task types they cannot serve.
+# --------------------------------------------------------------------------- #
+def _llm_enabled() -> bool:
+    return os.environ.get("PDCI_WORKER_ENABLE_LLM", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+if _llm_enabled():
+    from . import llm as _llm
+
+    @handler("llm_generate")
+    def _llm_generate(payload: dict) -> dict:
+        return _llm.generate(payload)
+
+    @handler("llm_embed")
+    def _llm_embed(payload: dict) -> dict:
+        return _llm.embed(payload)
+
+    @handler("llm_models")
+    def _llm_models(payload: dict) -> dict:
+        return _llm.list_models(payload)

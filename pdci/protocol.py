@@ -174,6 +174,23 @@ class CheckpointRequest(BaseModel):
     location: Optional[str] = None
 
 
+class AiGenerateRequest(BaseModel):
+    """Submit a text-generation job to a GPU/model worker and wait for the result."""
+
+    prompt: str
+    model: Optional[str] = None
+    system: Optional[str] = None
+    max_tokens: int = 512
+    temperature: float = 0.7
+    # Placement knobs.
+    require_gpu: bool = False
+    gpu_vram_mb: float = 0.0
+    cpu_cores: float = 1.0
+    memory_mb: float = 512.0
+    prefers_node: Optional[str] = None
+    timeout_s: float = 120.0
+
+
 class Heartbeat(BaseModel):
     node_id: str
     status: NodeStatus = NodeStatus.online

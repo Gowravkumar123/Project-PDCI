@@ -17,6 +17,8 @@ const TASK_FIELDS = {
   sleep: { key: "seconds", type: "number", label: "Seconds", def: 2 },
   prime_count: { key: "n", type: "number", label: "n (upper bound)", def: 1000000 },
   pdf_metadata: { key: "path", type: "text", label: "PDF path (in worker sandbox)", def: "" },
+  llm_generate: { key: "prompt", type: "text", label: "Prompt", def: "Say hello in one sentence." },
+  llm_embed: { key: "input", type: "text", label: "Text to embed", def: "hello world" },
 };
 
 let knownTypes = Object.keys(TASK_FIELDS);

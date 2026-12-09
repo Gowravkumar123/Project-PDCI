@@ -337,6 +337,27 @@ One command brings up Postgres + Redis + Prometheus + Grafana:
 
 ---
 
+## Remote GPU / model serving
+
+Run a model on a GPU machine and call it from anywhere on the cluster (blueprint
+§10). A worker started with `PDCI_WORKER_ENABLE_LLM=true` on a GPU host runs a
+local **Ollama** or **OpenAI-compatible (vLLM/llama.cpp)** server and advertises
+`llm_generate`, `llm_embed`, `llm_models`. The scheduler routes LLM tasks only to
+workers that advertise them, owner `allow_gpu` still gates GPU use, and jobs stay
+**typed** (no arbitrary code; the model server is contacted only on the worker's
+own machine).
+
+```bash
+curl -X POST -H "Authorization: Bearer $PDCI_AUTH_TOKEN" -H "Content-Type: application/json" \
+  -d '{"prompt":"Explain PDCI in one sentence.","require_gpu":true}' \
+  http://CONTROLLER:8080/api/v1/ai/generate
+```
+
+`/ai/generate` submits an `llm_generate` task and waits for the result (or returns
+`504` + a `task_id` to poll). Full guide: [`deploy/GPU.md`](deploy/GPU.md).
+
+---
+
 ## Configuration
 
 All settings have safe defaults and are read from environment variables (or a
@@ -481,6 +502,7 @@ GET  /audit (A)                 GET  /audit/verify (A)        ← tamper-evident
 GET  /auth/config (public)      POST /auth/login             GET /auth/me (A) ← admin login
 GET  /metrics (A*)              GET  /nodes/{id}/history (A)  ← Prometheus + usage history
 POST /tasks/{id}/checkpoint (N) GET /tasks/{id}/checkpoints (A) ← resume long/batch work
+POST /ai/generate (A)                                         ← run a prompt on a GPU/model worker
 ```
 *`/metrics` is admin-only unless `PDCI_METRICS_PUBLIC=true`.
 

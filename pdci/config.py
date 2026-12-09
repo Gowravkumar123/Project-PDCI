@@ -125,6 +125,17 @@ class WorkerSettings(BaseSettings):
     poll_interval_s: int = 2
     max_concurrent_tasks: int = 0    # 0 => derived from CPU count
 
+    # Remote GPU / model serving (blueprint section 10). When enabled, this worker
+    # advertises llm_generate / llm_embed / llm_models and proxies them to a model
+    # server running on THIS machine (e.g. Ollama or a vLLM / OpenAI-compatible
+    # endpoint). The scheduler routes LLM tasks only to workers that advertise them.
+    enable_llm: bool = False
+    model_backend: str = "ollama"            # ollama | openai  (openai = vLLM/llama.cpp/OpenAI-compatible)
+    model_backend_url: str = "http://127.0.0.1:11434"  # ollama default; openai e.g. http://127.0.0.1:8000/v1
+    model_api_key: str = ""                  # for an OpenAI-compatible backend, if it needs one
+    model_default: str = ""                  # default model name when a task omits it
+    model_timeout_s: float = 120.0
+
     # Filesystem sandbox for handlers that read files (e.g. pdf_metadata).
     # Any path a task references must resolve inside this directory; anything
     # outside is refused. This enforces the blueprint's "restrict each job's
