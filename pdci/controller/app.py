@@ -23,7 +23,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 def create_app(settings: ControllerSettings | None = None) -> FastAPI:
     settings = settings or ControllerSettings()
 
-    init_engine(settings.database_url)
+    init_engine(settings.database_url, settings.db_schema)
     security.configure(settings)
     audit.configure(settings.effective_audit_key())
     directives.configure(settings.redis_url)

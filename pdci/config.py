@@ -21,7 +21,16 @@ class ControllerSettings(BaseSettings):
     port: int = 8080
 
     # SQLite by default; set to a postgresql+psycopg://... URL to use PostgreSQL.
+    # A bare postgresql:// (or postgres://) URL is accepted too and pinned to the
+    # psycopg v3 driver automatically.
     database_url: str = "sqlite:///./pdci.db"
+
+    # Optional PostgreSQL schema to place all PDCI tables in (e.g. "pdci"). Use
+    # this to share a database with other apps WITHOUT touching their tables:
+    # PDCI's objects live in their own schema (pdci.tasks, pdci.nodes, ...) and
+    # the schema is created on startup if missing. Empty => the default schema
+    # (``public``). Ignored for SQLite.
+    db_schema: str = ""
 
     # Shared bearer token for controller<->worker auth. mTLS is the Phase 6
     # target; this token is the lightweight first-build stand-in. Override it
