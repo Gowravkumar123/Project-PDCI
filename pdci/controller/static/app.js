@@ -1,7 +1,15 @@
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
-const tokenInput = $("#token");
+
+// Auth state. In login mode we hold a signed session token; in token mode we
+// read the (advanced) bearer-token box.
+let loginEnabled = false;
+let authToken = sessionStorage.getItem("pdci_token") || "";
+
+function getToken() {
+  return loginEnabled ? authToken : $("#token").value.trim();
+}
 
 // Known task types and their primary payload field (type, label, default).
 const TASK_FIELDS = {
@@ -14,7 +22,7 @@ const TASK_FIELDS = {
 let knownTypes = Object.keys(TASK_FIELDS);
 
 function authHeaders(json) {
-  const h = { Authorization: `Bearer ${tokenInput.value.trim()}` };
+  const h = { Authorization: `Bearer ${getToken()}` };
   if (json) h["Content-Type"] = "application/json";
   return h;
 }
@@ -277,6 +285,98 @@ async function tick() {
   } catch (err) {
     status.textContent = `error: ${err.message}`;
     status.className = "status bad";
+    if (loginEnabled && /\b401\b/.test(err.message)) logout();
+  }
+}
+
+// --------------------------------------------------------------------------- //
+// Auth: login overlay (admin login) or token box (single-machine / dev)
+// --------------------------------------------------------------------------- //
+let timer = null;
+function startTicking() { tick(); if (!timer) timer = setInterval(tick, 2000); }
+function stopTicking() { if (timer) { clearInterval(timer); timer = null; } }
+
+function onAuthed() {
+  $("#login-overlay").hidden = true;
+  if (loginEnabled) {
+    $("#whoami").hidden = false;
+    $("#whoami").textContent = "signed in";
+    $("#logout-btn").hidden = false;
+  }
+  startTicking();
+}
+
+function showLogin() {
+  stopTicking();
+  $("#login-overlay").hidden = false;
+  $("#login-user").focus();
+}
+
+function logout() {
+  authToken = "";
+  sessionStorage.removeItem("pdci_token");
+  $("#whoami").hidden = true;
+  $("#logout-btn").hidden = true;
+  showLogin();
+}
+
+async function validateSession() {
+  try {
+    const res = await fetch("/api/v1/auth/me", { headers: authHeaders(false) });
+    return res.ok;
+  } catch (e) { return false; }
+}
+
+async function doLogin(ev) {
+  ev.preventDefault();
+  const msg = $("#login-msg");
+  msg.textContent = "signing in…";
+  try {
+    const res = await fetch("/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: $("#login-user").value,
+        password: $("#login-pass").value,
+      }),
+    });
+    if (!res.ok) {
+      let d = "invalid credentials";
+      try { d = (await res.json()).detail || d; } catch (e) {}
+      throw new Error(d);
+    }
+    const data = await res.json();
+    authToken = data.token;
+    sessionStorage.setItem("pdci_token", authToken);
+    $("#login-pass").value = "";
+    msg.textContent = "";
+    onAuthed();
+  } catch (err) {
+    msg.textContent = err.message;
+  }
+}
+
+async function initAuth() {
+  try {
+    const cfg = await (await fetch("/api/v1/auth/config")).json();
+    loginEnabled = !!cfg.login_enabled;
+  } catch (e) {
+    loginEnabled = false;
+  }
+
+  if (loginEnabled) {
+    $("#token-box").hidden = true;
+    if (authToken && (await validateSession())) {
+      onAuthed();
+    } else {
+      authToken = "";
+      sessionStorage.removeItem("pdci_token");
+      showLogin();
+    }
+  } else {
+    $("#token-box").hidden = false;
+    $("#token").addEventListener("change", tick);
+    onAuthed();
   }
 }
 
@@ -284,6 +384,6 @@ async function tick() {
 renderTypeOptions();
 $("#f-type").addEventListener("change", renderDynamicField);
 $("#submit-form").addEventListener("submit", onSubmit);
-tokenInput.addEventListener("change", tick);
-tick();
-setInterval(tick, 2000);
+$("#login-form").addEventListener("submit", doLogin);
+$("#logout-btn").addEventListener("click", logout);
+initAuth();

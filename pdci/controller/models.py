@@ -149,3 +149,65 @@ class TaskCheckpoint(Base):
     marker: Mapped[dict] = mapped_column(JSON, default=dict)  # e.g. completed batch ids
     location: Mapped[str | None] = mapped_column(String(512), nullable=True)
     at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+
+
+class NodeCredential(Base):
+    """Per-worker revocable identity (blueprint section 14).
+
+    Minted when a worker enrolls; only the SHA-256 of the key is stored. A worker
+    presents its key on every call. An admin can revoke it to lock one machine out
+    without rotating the whole cluster's credential.
+    """
+
+    __tablename__ = "node_credentials"
+
+    node_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("nodes.node_id", ondelete="CASCADE"), primary_key=True
+    )
+    key_hash: Mapped[str] = mapped_column(String(64))  # sha256 hexdigest of the key
+    enrolled_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
+    rotated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class WorkerPermission(Base):
+    """Controller-side admission policy for a worker (blueprint section 15).
+
+    Distinct from the owner's local ParticipationPolicy: this is what the cluster
+    admin allows a node to run, enforced during scheduling and at claim time.
+    """
+
+    __tablename__ = "worker_permissions"
+
+    node_id: Mapped[str] = mapped_column(
+        String(128), ForeignKey("nodes.node_id", ondelete="CASCADE"), primary_key=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # None => every registered handler is allowed; a list restricts to those types.
+    allowed_task_types: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    max_concurrent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    note: Mapped[str] = mapped_column(String(255), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class AuditLog(Base):
+    """Append-only, tamper-evident audit trail (blueprint section 14).
+
+    Each row carries ``prev_hash`` and ``entry_hash`` where
+    ``entry_hash = HMAC(audit_key, prev_hash + canonical(entry))``. Any edit,
+    deletion or reordering breaks the chain, and the HMAC key means entries
+    cannot be forged by someone who only has database access.
+    """
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+    actor: Mapped[str] = mapped_column(String(128))       # "admin", a node_id, or "enroll"
+    action: Mapped[str] = mapped_column(String(64), index=True)
+    node_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    prev_hash: Mapped[str] = mapped_column(String(64))
+    entry_hash: Mapped[str] = mapped_column(String(64))

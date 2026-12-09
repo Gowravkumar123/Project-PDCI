@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..config import ControllerSettings
-from . import api, security
+from . import api, audit, directives, security
 from .background import BackgroundLoops
 from .db import init_engine
 
@@ -25,6 +25,8 @@ def create_app(settings: ControllerSettings | None = None) -> FastAPI:
 
     init_engine(settings.database_url)
     security.configure(settings)
+    audit.configure(settings.effective_audit_key())
+    directives.configure(settings.redis_url)
 
     # Warn on any launch path (uvicorn/gunicorn CLI included). The binding-aware
     # fail-closed check lives in controller.main for the `pdci-controller` path.
@@ -38,11 +40,18 @@ def create_app(settings: ControllerSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        loops.start()
+        # Run the placement + reaper loops only where enabled. With multiple
+        # controller processes (uvicorn --workers N), run them in exactly one to
+        # avoid racing schedulers; set PDCI_RUN_SCHEDULER=false in the others.
+        if settings.run_scheduler:
+            loops.start()
+        else:
+            log.info("scheduler/reaper disabled in this process (PDCI_RUN_SCHEDULER=false)")
         try:
             yield
         finally:
-            loops.stop()
+            if settings.run_scheduler:
+                loops.stop()
 
     app = FastAPI(
         title="PDCI Controller",
@@ -57,7 +66,13 @@ def create_app(settings: ControllerSettings | None = None) -> FastAPI:
 
     @app.get("/healthz", tags=["meta"])
     def healthz():
-        return {"status": "ok", "version": "0.1.0"}
+        return {
+            "status": "ok",
+            "version": "0.1.0",
+            "scheduler": settings.run_scheduler,
+            "directives_backend": "redis" if directives.redis_enabled() else "memory",
+            "login_enabled": settings.login_enabled(),
+        }
 
     # Dashboard (blueprint: simple dashboard in Phase 1).
     if STATIC_DIR.exists():

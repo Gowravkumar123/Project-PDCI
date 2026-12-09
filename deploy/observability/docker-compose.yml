@@ -1,0 +1,51 @@
+# Durable infra + observability for PDCI (blueprint §4).
+#
+# Brings up PostgreSQL + Redis (durable state & shared directives) and
+# Prometheus + Grafana (metrics & dashboards). You run the PDCI controller
+# yourself (python -m pdci.controller.main) pointed at these, so the scheduler
+# stays in one process. See README.md in this folder.
+#
+#   docker compose -f deploy/observability/docker-compose.yml up -d
+#
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: pdci
+      POSTGRES_PASSWORD: pdci-secret
+      POSTGRES_DB: pdci
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["6379:6379"]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+    extra_hosts:
+      # Lets Prometheus reach the controller running on the host (Linux).
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports: ["3000:3000"]
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  grafana-data:

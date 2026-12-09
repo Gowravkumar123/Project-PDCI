@@ -132,6 +132,46 @@ class RegistrationResponse(BaseModel):
     heartbeat_interval_s: int
     poll_interval_s: int
     message: str = ""
+    # A unique, revocable key minted for this worker. The worker sends it on every
+    # later call (X-PDCI-Node-Id / X-PDCI-Node-Key). Returned once at enrollment.
+    node_key: str = ""
+
+
+class WorkerPermissionUpdate(BaseModel):
+    """Admin-set admission policy for a worker (controller side)."""
+
+    enabled: Optional[bool] = None
+    # Use the *_set flags to distinguish "leave unchanged" from "set to null/all".
+    allowed_task_types: Optional[list[str]] = None
+    allowed_task_types_set: bool = False
+    max_concurrent: Optional[int] = None
+    max_concurrent_set: bool = False
+    note: Optional[str] = None
+
+
+class WorkerPermissionView(BaseModel):
+    node_id: str
+    enabled: bool
+    allowed_task_types: Optional[list[str]] = None
+    max_concurrent: Optional[int] = None
+    note: str = ""
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class LoginResponse(BaseModel):
+    token: str
+    expires_at: int   # unix epoch seconds
+    subject: str = "admin"
+
+
+class CheckpointRequest(BaseModel):
+    node_id: Optional[str] = None
+    marker: dict[str, Any] = Field(default_factory=dict)
+    location: Optional[str] = None
 
 
 class Heartbeat(BaseModel):

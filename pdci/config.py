@@ -29,10 +29,54 @@ class ControllerSettings(BaseSettings):
     # print(secrets.token_urlsafe(32))"`).
     auth_token: str = "pdci-dev-token"
 
-    # Optional server TLS. Set both to serve HTTPS. Mutual TLS (client certs) is
-    # the Phase 6 target and documented in the README.
+    # Optional server TLS. Set both to serve HTTPS.
     tls_certfile: str = ""
     tls_keyfile: str = ""
+    # Mutual TLS: set the CA that signed the worker client certs and require a
+    # verified client cert on every connection. See packaging/make-certs.* and
+    # deploy/MTLS.md. HTTP keeps working when these are unset.
+    tls_ca_certfile: str = ""
+    tls_require_client_cert: bool = False
+
+    # Per-worker enrollment. A worker presents the enrollment token to register
+    # and receives a unique, revocable node key used for every later call. Keep
+    # this DISTINCT from auth_token on a real LAN so worker machines never hold
+    # the admin credential. Empty => falls back to auth_token (fine on one host).
+    enrollment_token: str = ""
+
+    # Secret key for the tamper-evident audit-log HMAC chain. Empty => derived
+    # from auth_token. Set a dedicated PDCI_AUDIT_KEY so audit entries cannot be
+    # forged even by someone who later learns the auth token.
+    audit_key: str = ""
+
+    # Admin login for the dashboard. When a username and a password (or password
+    # hash) are set, the dashboard shows a login form and the controller issues a
+    # short-lived signed session token. The admin bearer token still works for
+    # CLI/automation. Leave unset to keep token-only access.
+    admin_username: str = ""
+    admin_password: str = ""          # plaintext (dev); prefer admin_password_hash
+    admin_password_hash: str = ""     # pbkdf2_sha256$<iterations>$<salt_hex>$<hash_hex>
+    session_key: str = ""             # empty => derived from auth_token
+    session_ttl_s: int = 43200        # login session lifetime (12h)
+
+    # Observability / durable infra.
+    redis_url: str = ""               # enable Redis-backed directives + cache
+    metrics_public: bool = False      # expose /metrics without the admin token
+    history_retention_hours: int = 72  # prune resource_usage_history older than this
+    run_scheduler: bool = True        # run the placement+reaper loops in THIS process
+
+    def effective_enrollment_token(self) -> str:
+        return self.enrollment_token or self.auth_token
+
+    def effective_audit_key(self) -> str:
+        # Domain-separated derivation so the audit key is not literally the token.
+        return self.audit_key or f"pdci-audit-v1|{self.auth_token}"
+
+    def effective_session_key(self) -> str:
+        return self.session_key or f"pdci-session-v1|{self.auth_token}"
+
+    def login_enabled(self) -> bool:
+        return bool(self.admin_username and (self.admin_password or self.admin_password_hash))
 
     # Timing (seconds) - blueprint section 7 starting values.
     heartbeat_interval_s: int = 5
@@ -57,6 +101,16 @@ class WorkerSettings(BaseSettings):
     controller_url: str = "http://127.0.0.1:8080"
     auth_token: str = "pdci-dev-token"
 
+    # Enrollment: present this to register; the controller returns a unique node
+    # key used for every later call. Empty => falls back to auth_token.
+    enrollment_token: str = ""
+
+    # Client TLS, for a controller served over HTTPS / mutual TLS.
+    controller_cafile: str = ""      # CA bundle used to verify the controller cert
+    tls_verify: bool = True          # verify the controller's TLS certificate
+    client_certfile: str = ""        # this worker's client cert (mutual TLS)
+    client_keyfile: str = ""         # this worker's client key (mutual TLS)
+
     node_id: str = ""                # blank => derived from hostname + machine id
     owner: str = ""
 
@@ -76,3 +130,6 @@ class WorkerSettings(BaseSettings):
     # outside is refused. This enforces the blueprint's "restrict each job's
     # filesystem access" rule. Defaults to ./pdci_data under the worker's CWD.
     data_dir: str = "./pdci_data"
+
+    def effective_enrollment_token(self) -> str:
+        return self.enrollment_token or self.auth_token

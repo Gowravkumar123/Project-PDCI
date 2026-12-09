@@ -3,6 +3,8 @@
 *.pem
 *.key
 *.crt
+# Generated TLS material (private CA + per-worker keys) - never commit these
+certs/
 
 # Local database & data
 *.db

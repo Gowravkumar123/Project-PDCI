@@ -1,0 +1,74 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "schemaVersion": 39,
+  "title": "PDCI Cluster",
+  "tags": ["pdci"],
+  "time": { "from": "now-1h", "to": "now" },
+  "refresh": "10s",
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "Prometheus" },
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat", "title": "Nodes online",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "targets": [{ "expr": "pdci_nodes_online", "refId": "A" }]
+    },
+    {
+      "type": "stat", "title": "Tasks running",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "targets": [{ "expr": "pdci_tasks{state=\"running\"}", "refId": "A" }]
+    },
+    {
+      "type": "stat", "title": "Cluster cores available",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "targets": [{ "expr": "pdci_cluster_cpu_cores_available", "refId": "A" }]
+    },
+    {
+      "type": "stat", "title": "Cluster RAM available (MB)",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "targets": [{ "expr": "pdci_cluster_ram_mb_available", "refId": "A" }]
+    },
+    {
+      "type": "timeseries", "title": "Tasks by state",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "expr": "pdci_tasks", "legendFormat": "{{state}}", "refId": "A" }]
+    },
+    {
+      "type": "timeseries", "title": "Task throughput (per 5m)",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [
+        { "expr": "rate(pdci_tasks_succeeded_total[5m])", "legendFormat": "succeeded/s", "refId": "A" },
+        { "expr": "rate(pdci_tasks_failed_total[5m])", "legendFormat": "failed/s", "refId": "B" },
+        { "expr": "rate(pdci_tasks_submitted_total[5m])", "legendFormat": "submitted/s", "refId": "C" }
+      ]
+    },
+    {
+      "type": "timeseries", "title": "Per-node CPU %",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [{ "expr": "pdci_node_cpu_percent", "legendFormat": "{{node}}", "refId": "A" }]
+    },
+    {
+      "type": "timeseries", "title": "Per-node available RAM (MB)",
+      "datasource": "${datasource}",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [{ "expr": "pdci_node_available_ram_mb", "legendFormat": "{{node}}", "refId": "A" }]
+    }
+  ]
+}

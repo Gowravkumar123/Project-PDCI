@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 10s
+
+scrape_configs:
+  - job_name: pdci-controller
+    metrics_path: /api/v1/metrics
+    static_configs:
+      # Controller running on the host machine. On Docker Desktop (Windows/Mac)
+      # host.docker.internal resolves automatically; on Linux the compose file
+      # maps it via extra_hosts.
+      - targets: ["host.docker.internal:8080"]
+    # The /metrics endpoint requires the admin token unless you set
+    # PDCI_METRICS_PUBLIC=true on the controller. If it does, delete this block;
+    # otherwise put your admin token here (or use authorization.credentials_file).
+    authorization:
+      type: Bearer
+      credentials: REPLACE_WITH_PDCI_AUTH_TOKEN

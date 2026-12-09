@@ -13,12 +13,25 @@
       <span class="tagline">Personal Distributed Computing Infrastructure</span>
     </div>
     <div class="controls">
-      <label>Bearer token
+      <label id="token-box">Bearer token
         <input id="token" type="password" value="pdci-dev-token" />
       </label>
+      <span id="whoami" class="whoami" hidden></span>
+      <button id="logout-btn" class="btn-sm" hidden>Log out</button>
       <span id="status" class="status">connecting…</span>
     </div>
   </header>
+
+  <div id="login-overlay" class="overlay" hidden>
+    <form id="login-form" class="login-card">
+      <div class="login-brand"><span class="logo">PDCI</span></div>
+      <h2>Admin sign in</h2>
+      <label>Username<input id="login-user" type="text" autocomplete="username" /></label>
+      <label>Password<input id="login-pass" type="password" autocomplete="current-password" /></label>
+      <button type="submit">Sign in</button>
+      <div id="login-msg" class="login-msg"></div>
+    </form>
+  </div>
 
   <section class="kpis" id="kpis"></section>
 

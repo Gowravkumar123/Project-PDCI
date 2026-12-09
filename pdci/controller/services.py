@@ -19,15 +19,23 @@ from ..protocol import (
     TaskView,
     TERMINAL_STATES,
 )
+from . import audit, metrics, security
 from .models import (
+    AuditLog,
     Node,
+    NodeCredential,
     NodeHeartbeat,
     NodeResources,
     ResourceUsageHistory,
     Task,
     TaskAssignment,
     TaskEvent,
+    WorkerPermission,
 )
+
+
+class NodeRevoked(Exception):
+    """Raised when a revoked node tries to re-enroll."""
 
 
 # --------------------------------------------------------------------------- #
@@ -57,6 +65,11 @@ def record_event(
 # Node registry
 # --------------------------------------------------------------------------- #
 def register_node(session: Session, reg: NodeRegistration) -> Node:
+    # A revoked node may not re-enroll until an admin reinstates it.
+    cred = session.get(NodeCredential, reg.node_id)
+    if cred is not None and cred.revoked:
+        raise NodeRevoked(reg.node_id)
+
     node = session.get(Node, reg.node_id)
     now = datetime.utcnow()
     if node is None:
@@ -87,8 +100,109 @@ def register_node(session: Session, reg: NodeRegistration) -> Node:
     node.resources.reserved_mem_mb = 0.0
     node.resources.reserved_vram_mb = 0.0
 
+    # Ensure a default admission policy exists (enabled, all task types allowed).
+    if session.get(WorkerPermission, reg.node_id) is None:
+        session.add(WorkerPermission(node_id=reg.node_id))
+
     session.flush()
     return node
+
+
+# --------------------------------------------------------------------------- #
+# Per-worker credentials and permissions (blueprint section 14 / 15)
+# --------------------------------------------------------------------------- #
+def mint_node_key(session: Session, node_id: str) -> str:
+    """Create or rotate a node's revocable key. Returns the plaintext once; only
+    its hash is stored."""
+    key = security.mint_key()
+    cred = session.get(NodeCredential, node_id)
+    now = datetime.utcnow()
+    if cred is None:
+        cred = NodeCredential(node_id=node_id, key_hash=security.hash_key(key), enrolled_at=now)
+        session.add(cred)
+    else:
+        cred.key_hash = security.hash_key(key)
+        cred.revoked = False
+        cred.revoked_at = None
+    cred.rotated_at = now
+    session.flush()
+    return key
+
+
+def revoke_node(session: Session, node_id: str, *, actor: str = "admin") -> bool:
+    """Lock a worker out immediately and recover any tasks stranded on it.
+
+    Returns False if the node has no credential to revoke."""
+    cred = session.get(NodeCredential, node_id)
+    if cred is None:
+        return False
+    cred.revoked = True
+    cred.revoked_at = datetime.utcnow()
+    node = session.get(Node, node_id)
+    if node is not None:
+        node.status = "offline"
+        if node.heartbeat is not None:
+            node.heartbeat.status = "offline"
+    recovered = requeue_tasks_for_node(session, node_id)
+    audit.record(
+        session,
+        actor=actor,
+        action="node_revoke",
+        node_id=node_id,
+        detail={"tasks_recovered": recovered},
+    )
+    metrics.inc("pdci_nodes_revoked_total")
+    session.flush()
+    return True
+
+
+def reinstate_node(session: Session, node_id: str, *, actor: str = "admin") -> str | None:
+    """Clear a revocation and mint a fresh key. Returns the new key, or None."""
+    cred = session.get(NodeCredential, node_id)
+    if cred is None:
+        return None
+    key = mint_node_key(session, node_id)  # also clears revoked
+    audit.record(session, actor=actor, action="node_reinstate", node_id=node_id)
+    return key
+
+
+def set_worker_permission(
+    session: Session,
+    node_id: str,
+    *,
+    enabled: bool | None = None,
+    allowed_task_types: list[str] | None = None,
+    allowed_task_types_set: bool = False,
+    max_concurrent: int | None = None,
+    max_concurrent_set: bool = False,
+    note: str | None = None,
+    actor: str = "admin",
+) -> WorkerPermission:
+    perm = session.get(WorkerPermission, node_id)
+    if perm is None:
+        perm = WorkerPermission(node_id=node_id)
+        session.add(perm)
+    if enabled is not None:
+        perm.enabled = enabled
+    if allowed_task_types_set:
+        perm.allowed_task_types = allowed_task_types
+    if max_concurrent_set:
+        perm.max_concurrent = max_concurrent
+    if note is not None:
+        perm.note = note
+    session.flush()
+    audit.record(
+        session,
+        actor=actor,
+        action="permission_set",
+        node_id=node_id,
+        detail={
+            "enabled": perm.enabled,
+            "allowed_task_types": perm.allowed_task_types,
+            "max_concurrent": perm.max_concurrent,
+        },
+    )
+    return perm
 
 
 def apply_heartbeat(session: Session, hb: Heartbeat) -> Node | None:
@@ -158,6 +272,14 @@ def submit_task(session: Session, sub: TaskSubmission) -> Task:
         to_state=TaskState.queued.value,
         detail=f"type={sub.task_type}",
     )
+    audit.record(
+        session,
+        actor="admin",
+        action="task_submit",
+        task_id=task.task_id,
+        detail={"type": sub.task_type, "priority": sub.priority},
+    )
+    metrics.inc("pdci_tasks_submitted_total")
     session.flush()
     return task
 
@@ -169,11 +291,17 @@ def claim_task(session: Session, task_id: str, node_id: str) -> Task | None:
         return None
     if task.state != TaskState.reserved.value:
         return None
+    # Defence in depth: a revoked node cannot claim even a task it was assigned.
+    cred = session.get(NodeCredential, node_id)
+    if cred is not None and cred.revoked:
+        return None
     prev = task.state
     task.state = TaskState.running.value
     record_event(
         session, task_id=task_id, from_state=prev, to_state=task.state, node_id=node_id
     )
+    audit.record(session, actor=node_id, action="task_claim", task_id=task_id, node_id=node_id)
+    metrics.inc("pdci_tasks_claimed_total")
     session.flush()
     return task
 
@@ -218,8 +346,10 @@ def complete_task(
         task.state = TaskState.succeeded.value
         task.result = result
         task.error = None
+        metrics.inc("pdci_tasks_succeeded_total")
     else:
         if task.attempts <= task.max_retries:
+            metrics.inc("pdci_tasks_retried_total")
             # Retry on another worker.
             task.state = TaskState.queued.value
             task.assigned_node_id = None
@@ -232,13 +362,25 @@ def complete_task(
                 node_id=node_id,
                 detail=f"retry after failure: {error}",
             )
+            audit.record(
+                session, actor=node_id, action="task_retry", task_id=task_id, node_id=node_id
+            )
             session.flush()
             return task
         task.state = TaskState.failed.value
         task.error = error
+        metrics.inc("pdci_tasks_failed_total")
 
     record_event(
         session, task_id=task_id, from_state=prev, to_state=task.state, node_id=node_id
+    )
+    audit.record(
+        session,
+        actor=node_id,
+        action="task_result",
+        task_id=task_id,
+        node_id=node_id,
+        detail={"success": success, "state": task.state},
     )
     session.flush()
     return task

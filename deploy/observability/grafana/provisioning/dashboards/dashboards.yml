@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: PDCI
+    orgId: 1
+    folder: PDCI
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /etc/grafana/provisioning/dashboards

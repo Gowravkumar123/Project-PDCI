@@ -28,7 +28,14 @@ from ..protocol import (
     TaskRequirements,
     TaskState,
 )
-from .models import Node, NodeHeartbeat, NodeResources, Task
+from .models import (
+    Node,
+    NodeCredential,
+    NodeHeartbeat,
+    NodeResources,
+    Task,
+    WorkerPermission,
+)
 from .services import record_event
 
 # Serialise placement so reservations cannot race (safe for SQLite + threads).
@@ -83,9 +90,19 @@ def effective_available(res: NodeResources) -> Available:
 
 
 def check_eligibility(
-    task: Task, node: Node, res: NodeResources, now: datetime, settings: ControllerSettings
+    task: Task,
+    node: Node,
+    res: NodeResources,
+    now: datetime,
+    settings: ControllerSettings,
+    session: Session | None = None,
 ) -> tuple[bool, str]:
-    """Stage A. Returns (eligible, reason-if-not)."""
+    """Stage A. Returns (eligible, reason-if-not).
+
+    When ``session`` is given, the controller-side security policy is also
+    enforced: a revoked node, or one the admin disabled or restricted to other
+    task types, is ineligible. (Unit tests call without a session to check the
+    pure resource filters.)"""
     req = TaskRequirements(**(task.requirements or {}))
     snap = ResourceSnapshot(**(res.snapshot or {}))
     policy = _policy(node)
@@ -93,6 +110,18 @@ def check_eligibility(
     hb = node.heartbeat
     if not node_online(hb, now, settings.stale_after_s):
         return False, "offline/stale"
+
+    # Controller-side admission policy (revocation + admin permissions).
+    if session is not None:
+        cred = session.get(NodeCredential, node.node_id)
+        if cred is not None and cred.revoked:
+            return False, "node revoked"
+        perm = session.get(WorkerPermission, node.node_id)
+        if perm is not None:
+            if not perm.enabled:
+                return False, "node disabled by admin"
+            if perm.allowed_task_types is not None and task.task_type not in perm.allowed_task_types:
+                return False, "task type not permitted for this node by admin"
 
     if policy.mode == ParticipationMode.paused:
         return False, "owner paused"
@@ -243,7 +272,7 @@ def schedule_once(session: Session, settings: ControllerSettings) -> int:
                 res = node.resources
                 if res is None:
                     continue
-                ok, _reason = check_eligibility(task, node, res, now, settings)
+                ok, _reason = check_eligibility(task, node, res, now, settings, session)
                 if not ok:
                     continue
                 sc = score_node(task, node, res, settings)

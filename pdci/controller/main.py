@@ -68,6 +68,19 @@ def main() -> None:
             "ssl_keyfile": settings.tls_keyfile,
         }
         log.info("TLS enabled")
+        if settings.tls_ca_certfile:
+            import ssl as _ssl
+
+            ssl_kwargs["ssl_ca_certs"] = settings.tls_ca_certfile
+            ssl_kwargs["ssl_cert_reqs"] = (
+                _ssl.CERT_REQUIRED if settings.tls_require_client_cert else _ssl.CERT_OPTIONAL
+            )
+            if settings.tls_require_client_cert:
+                log.info("Mutual TLS enabled: workers must present a client cert signed by the CA")
+    elif settings.tls_ca_certfile or settings.tls_require_client_cert:
+        log.warning(
+            "Ignoring mTLS settings: set PDCI_TLS_CERTFILE and PDCI_TLS_KEYFILE to serve HTTPS first."
+        )
 
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info", **ssl_kwargs)
 

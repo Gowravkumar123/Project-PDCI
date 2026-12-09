@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -23,21 +24,61 @@ from ..protocol import (
     ResourceSnapshot,
     TaskClaim,
     TaskResult,
+    CheckpointRequest,
+    LoginRequest,
+    LoginResponse,
     TaskState,
     TaskSubmission,
     TaskView,
+    WorkerPermissionUpdate,
+    WorkerPermissionView,
 )
 from .db import get_session
-from .models import Node, Task
+from .models import AuditLog, Node, ResourceUsageHistory, Task, TaskCheckpoint, WorkerPermission
 from .scheduler import effective_available, node_online
-from .security import require_token
-from . import directives, services
+from . import audit, directives, metrics, security, services
+from .security import assert_identity, require_admin, require_enrollment, require_node
 
-router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_token)])
+# Admin/client endpoints require the admin token; worker and enrollment endpoints
+# carry their own dependency (require_node / require_enrollment) per route.
+router = APIRouter(prefix="/api/v1")
+_admin = [Depends(require_admin)]
 
 
 def get_settings() -> ControllerSettings:  # overridden in app factory
     raise RuntimeError("settings dependency not configured")
+
+
+# --------------------------------------------------------------------------- #
+# Admin login (dashboard)
+# --------------------------------------------------------------------------- #
+@router.get("/auth/config", tags=["auth"])
+def auth_config(settings: ControllerSettings = Depends(get_settings)):
+    """Public: tells the dashboard whether to show a login form or a token box."""
+    return {"login_enabled": settings.login_enabled()}
+
+
+@router.post("/auth/login", response_model=LoginResponse, tags=["auth"])
+def login(
+    body: LoginRequest,
+    session: Session = Depends(get_session),
+    settings: ControllerSettings = Depends(get_settings),
+):
+    if not settings.login_enabled():
+        raise HTTPException(status_code=400, detail="admin login is not configured")
+    if not security.verify_login(body.username, body.password, settings):
+        audit.record(session, actor="anon", action="login_failure", detail={"username": body.username})
+        metrics.inc("pdci_login_failures_total")
+        raise HTTPException(status_code=401, detail="invalid username or password")
+    token, exp = security.issue_session(settings)
+    audit.record(session, actor="admin", action="login_success", detail={"username": body.username})
+    return LoginResponse(token=token, expires_at=exp)
+
+
+@router.get("/auth/me", tags=["auth"], dependencies=_admin)
+def auth_me():
+    """Validate the current admin token/session (used by the dashboard on load)."""
+    return {"subject": "admin"}
 
 
 # --------------------------------------------------------------------------- #
@@ -46,24 +87,42 @@ def get_settings() -> ControllerSettings:  # overridden in app factory
 @router.post("/nodes/register", response_model=RegistrationResponse, tags=["nodes"])
 def register(
     reg: NodeRegistration,
+    identity: str = Depends(require_enrollment),
     session: Session = Depends(get_session),
     settings: ControllerSettings = Depends(get_settings),
 ):
-    services.register_node(session, reg)
+    try:
+        services.register_node(session, reg)
+    except services.NodeRevoked:
+        raise HTTPException(
+            status_code=403,
+            detail="this node is revoked; an admin must reinstate it before it can rejoin",
+        )
+    key = services.mint_node_key(session, reg.node_id)
+    audit.record(
+        session,
+        actor=identity,
+        action="node_enroll",
+        node_id=reg.node_id,
+        detail={"hostname": reg.hostname, "os": reg.os.value},
+    )
     return RegistrationResponse(
         node_id=reg.node_id,
         accepted=True,
         heartbeat_interval_s=settings.heartbeat_interval_s,
         poll_interval_s=settings.poll_interval_s,
         message="registered",
+        node_key=key,
     )
 
 
 @router.post("/nodes/heartbeat", response_model=HeartbeatResponse, tags=["nodes"])
 def heartbeat(
     hb: Heartbeat,
+    identity: str = Depends(require_node),
     session: Session = Depends(get_session),
 ):
+    assert_identity(identity, hb.node_id)
     node = services.apply_heartbeat(session, hb)
     if node is None:
         raise HTTPException(status_code=404, detail="unknown node; register first")
@@ -71,7 +130,7 @@ def heartbeat(
     return HeartbeatResponse(acknowledged=True, directives=pending)
 
 
-@router.get("/nodes", tags=["nodes"])
+@router.get("/nodes", tags=["nodes"], dependencies=_admin)
 def list_nodes(
     session: Session = Depends(get_session),
     settings: ControllerSettings = Depends(get_settings),
@@ -109,7 +168,7 @@ def list_nodes(
     return {"nodes": out}
 
 
-@router.get("/resources/available", tags=["resources"])
+@router.get("/resources/available", tags=["resources"], dependencies=_admin)
 def resources_available(
     session: Session = Depends(get_session),
     settings: ControllerSettings = Depends(get_settings),
@@ -139,7 +198,7 @@ def resources_available(
 # --------------------------------------------------------------------------- #
 # Tasks
 # --------------------------------------------------------------------------- #
-@router.post("/tasks", response_model=TaskView, tags=["tasks"])
+@router.post("/tasks", response_model=TaskView, tags=["tasks"], dependencies=_admin)
 def create_task(
     sub: TaskSubmission,
     session: Session = Depends(get_session),
@@ -148,7 +207,7 @@ def create_task(
     return services.task_to_view(task)
 
 
-@router.get("/tasks/{task_id}", response_model=TaskView, tags=["tasks"])
+@router.get("/tasks/{task_id}", response_model=TaskView, tags=["tasks"], dependencies=_admin)
 def get_task(task_id: str, session: Session = Depends(get_session)):
     task = session.get(Task, task_id)
     if task is None:
@@ -156,7 +215,7 @@ def get_task(task_id: str, session: Session = Depends(get_session)):
     return services.task_to_view(task)
 
 
-@router.get("/tasks", tags=["tasks"])
+@router.get("/tasks", tags=["tasks"], dependencies=_admin)
 def list_tasks(
     state: str | None = Query(default=None),
     batch_id: str | None = Query(default=None),
@@ -173,7 +232,7 @@ def list_tasks(
     return {"tasks": [services.task_to_view(t).model_dump(mode="json") for t in tasks]}
 
 
-@router.post("/tasks/{task_id}/cancel", response_model=TaskView, tags=["tasks"])
+@router.post("/tasks/{task_id}/cancel", response_model=TaskView, tags=["tasks"], dependencies=_admin)
 def cancel_task(task_id: str, session: Session = Depends(get_session)):
     task = session.get(Task, task_id)
     if task is None:
@@ -185,13 +244,14 @@ def cancel_task(task_id: str, session: Session = Depends(get_session)):
     task.state = TaskState.cancelled.value
     task.assigned_node_id = None
     services.record_event(session, task_id=task_id, from_state=prev, to_state=task.state)
+    audit.record(session, actor="admin", action="task_cancel", task_id=task_id)
     return services.task_to_view(task)
 
 
 # --------------------------------------------------------------------------- #
 # Worker-facing dispatch (pull model)
 # --------------------------------------------------------------------------- #
-@router.get("/workers/{node_id}", tags=["workers"])
+@router.get("/workers/{node_id}", tags=["workers"], dependencies=_admin)
 def get_worker(
     node_id: str,
     session: Session = Depends(get_session),
@@ -215,7 +275,7 @@ def get_worker(
     }
 
 
-@router.post("/workers/{node_id}/pause", tags=["workers"])
+@router.post("/workers/{node_id}/pause", tags=["workers"], dependencies=_admin)
 def pause_worker(node_id: str, session: Session = Depends(get_session)):
     """Ask a worker to stop accepting new tasks (running tasks finish).
 
@@ -225,21 +285,28 @@ def pause_worker(node_id: str, session: Session = Depends(get_session)):
     if session.get(Node, node_id) is None:
         raise HTTPException(status_code=404, detail="worker not found")
     directives.enqueue(node_id, "pause")
+    audit.record(session, actor="admin", action="worker_pause", node_id=node_id)
     return {"node_id": node_id, "directive": "pause", "queued": True}
 
 
-@router.post("/workers/{node_id}/resume", tags=["workers"])
+@router.post("/workers/{node_id}/resume", tags=["workers"], dependencies=_admin)
 def resume_worker(node_id: str, session: Session = Depends(get_session)):
     """Allow a paused worker to accept tasks again."""
     if session.get(Node, node_id) is None:
         raise HTTPException(status_code=404, detail="worker not found")
     directives.enqueue(node_id, "resume")
+    audit.record(session, actor="admin", action="worker_resume", node_id=node_id)
     return {"node_id": node_id, "directive": "resume", "queued": True}
 
 
 @router.get("/workers/{node_id}/tasks", tags=["workers"])
-def pull_tasks(node_id: str, session: Session = Depends(get_session)):
+def pull_tasks(
+    node_id: str,
+    identity: str = Depends(require_node),
+    session: Session = Depends(get_session),
+):
     """Worker pulls tasks reserved for it by the scheduler."""
+    assert_identity(identity, node_id)
     node = session.get(Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="worker not found")
@@ -249,11 +316,29 @@ def pull_tasks(node_id: str, session: Session = Depends(get_session)):
             Task.state == TaskState.reserved.value,
         )
     ).scalars().all()
-    return {"tasks": [services.task_to_view(t).model_dump(mode="json") for t in reserved]}
+    out = []
+    for t in reserved:
+        view = services.task_to_view(t).model_dump(mode="json")
+        # Hand back resume metadata so a rescheduled task skips completed work.
+        cp = session.execute(
+            select(TaskCheckpoint)
+            .where(TaskCheckpoint.task_id == t.task_id)
+            .order_by(TaskCheckpoint.id.desc())
+            .limit(1)
+        ).scalars().first()
+        view["checkpoint"] = cp.marker if cp is not None else None
+        out.append(view)
+    return {"tasks": out}
 
 
 @router.post("/tasks/{task_id}/claim", response_model=TaskView, tags=["workers"])
-def claim(task_id: str, claim: TaskClaim, session: Session = Depends(get_session)):
+def claim(
+    task_id: str,
+    claim: TaskClaim,
+    identity: str = Depends(require_node),
+    session: Session = Depends(get_session),
+):
+    assert_identity(identity, claim.node_id)
     task = services.claim_task(session, task_id, claim.node_id)
     if task is None:
         raise HTTPException(status_code=409, detail="task not claimable by this node")
@@ -261,7 +346,13 @@ def claim(task_id: str, claim: TaskClaim, session: Session = Depends(get_session
 
 
 @router.post("/tasks/{task_id}/result", response_model=TaskView, tags=["workers"])
-def post_result(task_id: str, res: TaskResult, session: Session = Depends(get_session)):
+def post_result(
+    task_id: str,
+    res: TaskResult,
+    identity: str = Depends(require_node),
+    session: Session = Depends(get_session),
+):
+    assert_identity(identity, res.node_id)
     task = services.complete_task(
         session,
         task_id=task_id,
@@ -278,9 +369,222 @@ def post_result(task_id: str, res: TaskResult, session: Session = Depends(get_se
 # --------------------------------------------------------------------------- #
 # Cluster
 # --------------------------------------------------------------------------- #
-@router.get("/cluster/summary", response_model=ClusterSummary, tags=["cluster"])
+@router.get("/cluster/summary", response_model=ClusterSummary, tags=["cluster"], dependencies=_admin)
 def summary(
     session: Session = Depends(get_session),
     settings: ControllerSettings = Depends(get_settings),
 ):
     return services.cluster_summary(session, settings.stale_after_s)
+
+
+# --------------------------------------------------------------------------- #
+# Security administration (blueprint section 14): revoke, permissions, audit
+# --------------------------------------------------------------------------- #
+@router.post("/nodes/{node_id}/revoke", tags=["security"], dependencies=_admin)
+def revoke_node(node_id: str, session: Session = Depends(get_session)):
+    """Lock a worker out immediately: its node key stops working, it cannot
+    re-enroll, and any tasks stranded on it are recovered."""
+    if not services.revoke_node(session, node_id):
+        raise HTTPException(status_code=404, detail="node has no credential to revoke")
+    return {"node_id": node_id, "revoked": True}
+
+
+@router.post("/nodes/{node_id}/reinstate", response_model=RegistrationResponse, tags=["security"], dependencies=_admin)
+def reinstate_node(
+    node_id: str,
+    session: Session = Depends(get_session),
+    settings: ControllerSettings = Depends(get_settings),
+):
+    """Clear a revocation and mint a fresh node key for the worker to re-enroll with."""
+    key = services.reinstate_node(session, node_id)
+    if key is None:
+        raise HTTPException(status_code=404, detail="node has no credential")
+    return RegistrationResponse(
+        node_id=node_id,
+        accepted=True,
+        heartbeat_interval_s=settings.heartbeat_interval_s,
+        poll_interval_s=settings.poll_interval_s,
+        message="reinstated",
+        node_key=key,
+    )
+
+
+def _permission_view(node_id: str, perm: WorkerPermission | None) -> WorkerPermissionView:
+    if perm is None:
+        return WorkerPermissionView(node_id=node_id, enabled=True)
+    return WorkerPermissionView(
+        node_id=node_id,
+        enabled=perm.enabled,
+        allowed_task_types=perm.allowed_task_types,
+        max_concurrent=perm.max_concurrent,
+        note=perm.note,
+    )
+
+
+@router.get("/nodes/{node_id}/permissions", response_model=WorkerPermissionView, tags=["security"], dependencies=_admin)
+def get_permissions(node_id: str, session: Session = Depends(get_session)):
+    return _permission_view(node_id, session.get(WorkerPermission, node_id))
+
+
+@router.put("/nodes/{node_id}/permissions", response_model=WorkerPermissionView, tags=["security"], dependencies=_admin)
+def set_permissions(
+    node_id: str,
+    update: WorkerPermissionUpdate,
+    session: Session = Depends(get_session),
+):
+    """Set the controller-side admission policy for a worker: enable/disable it or
+    restrict which task types it may run (``allowed_task_types=null`` means all)."""
+    perm = services.set_worker_permission(
+        session,
+        node_id,
+        enabled=update.enabled,
+        allowed_task_types=update.allowed_task_types,
+        allowed_task_types_set=update.allowed_task_types_set,
+        max_concurrent=update.max_concurrent,
+        max_concurrent_set=update.max_concurrent_set,
+        note=update.note,
+    )
+    return _permission_view(node_id, perm)
+
+
+@router.get("/audit", tags=["security"], dependencies=_admin)
+def list_audit(
+    limit: int = Query(default=100, le=1000),
+    session: Session = Depends(get_session),
+):
+    from sqlalchemy import select as _select
+
+    rows = (
+        session.execute(_select(AuditLog).order_by(AuditLog.id.desc()).limit(limit))
+        .scalars()
+        .all()
+    )
+    return {
+        "entries": [
+            {
+                "id": r.id,
+                "at": r.at.isoformat(),
+                "actor": r.actor,
+                "action": r.action,
+                "node_id": r.node_id,
+                "task_id": r.task_id,
+                "detail": r.detail,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/audit/verify", tags=["security"], dependencies=_admin)
+def verify_audit(session: Session = Depends(get_session)):
+    """Recompute the audit hash chain and report whether it is intact."""
+    return audit.verify(session)
+
+
+# --------------------------------------------------------------------------- #
+# Observability: Prometheus metrics + resource-usage history
+# --------------------------------------------------------------------------- #
+def _metrics_guard(
+    authorization: str | None = Header(default=None),
+    settings: ControllerSettings = Depends(get_settings),
+) -> None:
+    """Allow Prometheus to scrape without the admin token only when
+    PDCI_METRICS_PUBLIC is set; otherwise require the admin token/session."""
+    if settings.metrics_public:
+        return
+    require_admin(authorization)  # raises 401 if not an admin token/session
+
+
+@router.get("/metrics", tags=["observability"])
+def prometheus_metrics(
+    _: None = Depends(_metrics_guard),
+    session: Session = Depends(get_session),
+    settings: ControllerSettings = Depends(get_settings),
+):
+    return PlainTextResponse(
+        content=metrics.render(session, settings),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
+
+@router.get("/nodes/{node_id}/history", tags=["observability"], dependencies=_admin)
+def node_history(
+    node_id: str,
+    minutes: int = Query(default=60, ge=1, le=10080),
+    limit: int = Query(default=500, le=5000),
+    session: Session = Depends(get_session),
+):
+    """Recent resource-usage samples for one node (for charts / drill-down)."""
+    since = datetime.utcnow() - timedelta(minutes=minutes)
+    rows = (
+        session.execute(
+            select(ResourceUsageHistory)
+            .where(
+                ResourceUsageHistory.node_id == node_id,
+                ResourceUsageHistory.captured_at >= since,
+            )
+            .order_by(ResourceUsageHistory.captured_at.desc())
+            .limit(limit)
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        "node_id": node_id,
+        "samples": [
+            {
+                "at": r.captured_at.isoformat(),
+                "cpu_percent": round(r.cpu_percent, 1),
+                "available_ram_mb": round(r.available_ram_mb, 1),
+                "gpu_util_pct": round(r.gpu_util_pct, 1),
+                "net_latency_ms": round(r.net_latency_ms, 1),
+            }
+            for r in reversed(rows)
+        ],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Task checkpoints (blueprint section 12/15): resume long/batch work
+# --------------------------------------------------------------------------- #
+@router.post("/tasks/{task_id}/checkpoint", tags=["tasks"])
+def post_checkpoint(
+    task_id: str,
+    body: CheckpointRequest,
+    identity: str = Depends(require_node),
+    session: Session = Depends(get_session),
+):
+    """A worker (or admin) records resume metadata for a long/batch task, e.g.
+    completed batch ids. The latest checkpoint survives worker loss and is handed
+    back when the task is rescheduled, so completed work is not repeated."""
+    task = session.get(Task, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="task not found")
+    if body.node_id:
+        assert_identity(identity, body.node_id)
+    session.add(TaskCheckpoint(task_id=task_id, marker=body.marker, location=body.location))
+    audit.record(
+        session, actor=identity, action="task_checkpoint", task_id=task_id,
+        detail={"location": body.location},
+    )
+    return {"task_id": task_id, "saved": True}
+
+
+@router.get("/tasks/{task_id}/checkpoints", tags=["tasks"], dependencies=_admin)
+def get_checkpoints(task_id: str, session: Session = Depends(get_session)):
+    rows = (
+        session.execute(
+            select(TaskCheckpoint)
+            .where(TaskCheckpoint.task_id == task_id)
+            .order_by(TaskCheckpoint.id.desc())
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        "task_id": task_id,
+        "checkpoints": [
+            {"id": r.id, "marker": r.marker, "location": r.location, "at": r.at.isoformat()}
+            for r in rows
+        ],
+    }

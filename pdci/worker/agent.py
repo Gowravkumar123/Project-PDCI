@@ -44,11 +44,22 @@ class WorkerAgent:
 
         self.max_concurrent = settings.max_concurrent_tasks or (_os.cpu_count() or 2)
 
+        # TLS: verify may be a CA bundle path (string) or a bool; cert is this
+        # worker's client cert for mutual TLS (optional).
+        verify: bool | str = settings.controller_cafile or settings.tls_verify
+        cert = None
+        if settings.client_certfile and settings.client_keyfile:
+            cert = (settings.client_certfile, settings.client_keyfile)
+
         self._client = httpx.Client(
             base_url=settings.controller_url,
-            headers={"Authorization": f"Bearer {settings.auth_token}"},
             timeout=15.0,
+            verify=verify,
+            cert=cert,
         )
+        # Minted at enrollment; sent on every later call. None => fall back to the
+        # enrollment token as a bearer (compatibility with an older controller).
+        self._node_key: str | None = None
         self._stop = threading.Event()
         self._pool: ProcessPoolExecutor | None = None
         # task_id -> (Future, start_time)
@@ -74,6 +85,20 @@ class WorkerAgent:
             allowed_task_types=None,
         )
 
+    # -- auth --------------------------------------------------------------- #
+    def _apply_auth_headers(self) -> None:
+        """After enrollment, authenticate with the per-worker node key; otherwise
+        fall back to the enrollment token as a bearer (older controller)."""
+        if self._node_key:
+            self._client.headers.update(
+                {"X-PDCI-Node-Id": self.node_id, "X-PDCI-Node-Key": self._node_key}
+            )
+            self._client.headers.pop("Authorization", None)
+        else:
+            self._client.headers["Authorization"] = (
+                f"Bearer {self.settings.effective_enrollment_token()}"
+            )
+
     # -- registration / heartbeat ------------------------------------------ #
     def register(self) -> None:
         snap = collectors.collect_snapshot(cpu_interval=0.3)
@@ -87,9 +112,21 @@ class WorkerAgent:
             policy=self._policy(),
             resources=snap,
         )
-        resp = self._client.post("/api/v1/nodes/register", json=reg.model_dump(mode="json"))
+        # Enroll with the enrollment token; later calls use the minted node key.
+        enroll_headers = {
+            "Authorization": f"Bearer {self.settings.effective_enrollment_token()}"
+        }
+        resp = self._client.post(
+            "/api/v1/nodes/register", json=reg.model_dump(mode="json"), headers=enroll_headers
+        )
+        if resp.status_code == 403:
+            log.error("controller refused enrollment (node revoked?). Stopping.")
+            self._stop.set()
+            return
         resp.raise_for_status()
         data = resp.json()
+        self._node_key = data.get("node_key") or None
+        self._apply_auth_headers()
         log.info(
             "registered node %s (os=%s, cores=%d, handlers=%s)",
             self.node_id,
@@ -113,6 +150,10 @@ class WorkerAgent:
             if resp.status_code == 404:
                 log.warning("controller forgot us; re-registering")
                 self.register()
+                return
+            if resp.status_code == 401:
+                log.error("controller rejected our credentials (revoked?). Stopping worker.")
+                self._stop.set()
                 return
             if resp.status_code == 200:
                 self._apply_directives(resp.json().get("directives", []))
@@ -144,6 +185,10 @@ class WorkerAgent:
             return
         try:
             resp = self._client.get(f"/api/v1/workers/{self.node_id}/tasks")
+            if resp.status_code == 401:
+                log.error("controller rejected our credentials (revoked?). Stopping worker.")
+                self._stop.set()
+                return
             resp.raise_for_status()
         except httpx.HTTPError as exc:
             log.warning("pull failed: %s", exc)

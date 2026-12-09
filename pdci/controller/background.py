@@ -10,11 +10,11 @@ import logging
 import threading
 from datetime import datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from ..config import ControllerSettings
 from .db import session_scope
-from .models import Node, NodeHeartbeat
+from .models import Node, NodeHeartbeat, ResourceUsageHistory
 from .scheduler import schedule_once
 from .services import requeue_tasks_for_node
 
@@ -90,3 +90,10 @@ class BackgroundLoops:
                         node.status = "stale"
                         hb.status = "stale"
                         log.info("node %s is stale", node.node_id)
+
+            # Retention: keep resource_usage_history bounded.
+            retention_h = max(1, self.settings.history_retention_hours)
+            cutoff = now - timedelta(hours=retention_h)
+            session.execute(
+                delete(ResourceUsageHistory).where(ResourceUsageHistory.captured_at < cutoff)
+            )

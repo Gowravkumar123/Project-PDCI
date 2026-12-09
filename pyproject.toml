@@ -27,6 +27,7 @@ gpu = ["pynvml>=11.5"]              # NVIDIA GPU telemetry
 pdf = ["pypdf>=4.0"]               # pdf_metadata task handler
 images = ["pillow>=10.0"]          # image_thumbnail task handler
 postgres = ["psycopg[binary]>=3"] # PostgreSQL backend
+redis = ["redis>=5.0"]             # shared directives / cache (multi-process)
 dev = ["pytest>=8.0"]
 
 [project.scripts]

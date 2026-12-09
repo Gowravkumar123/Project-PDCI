@@ -289,20 +289,51 @@ build enforces today:
 | Control | Implementation |
 |---|---|
 | **No arbitrary code/shell** | Jobs are *typed*: a worker only runs a `task_type` it has a registered handler for. There is no endpoint that accepts shell commands or source code. |
-| **Authentication** | Every API call requires `Authorization: Bearer <token>`, compared in **constant time** (`hmac.compare_digest`) so the secret can't be timing-guessed. The token is never logged. |
+| **Authentication** | Every API call is authenticated, compared in **constant time** (`hmac.compare_digest`); secrets are never logged. Three roles: an **admin token** (root — submit/cancel/administer), a low-privilege **enrollment token** that worker machines hold to join, and a unique **per-worker node key** minted at enrollment and used for all later worker calls. |
+| **Admin login** | Optional dashboard login (`PDCI_ADMIN_USERNAME` + password/PBKDF2 hash) issues a short-lived **HMAC-signed session token**; passwords are checked in constant time and never stored in plaintext if you use a hash. The admin bearer token still works for CLI/automation. |
+| **Per-worker revocable identities** | Each worker's key is stored only as a SHA-256 hash and can be **revoked** instantly (`POST /nodes/{id}/revoke`) — locking one machine out, recovering its tasks, and blocking re-enrollment — without rotating the whole cluster. Reinstate with `/reinstate`. |
+| **Admin-side worker permissions** | `worker_permissions` lets the admin disable a node or restrict which `task_type`s it may run, enforced as a **hard scheduling filter** independent of what the worker advertises. |
+| **Tamper-evident audit trail** | Enrollment, revocation, submission, claim, result, cancel, pause/resume and permission changes are appended to an **HMAC hash-chained** `audit_log`. `GET /audit/verify` recomputes the chain and detects any edit, deletion or reorder. |
 | **Fail-closed defaults** | Binds to **loopback** by default. The controller **refuses to start** on a non-loopback address while still using the built-in dev token, and warns when serving plaintext on a LAN. |
-| **Transport security** | Optional server **TLS** via `PDCI_TLS_CERTFILE`/`PDCI_TLS_KEYFILE`. Mutual TLS is the documented next step (see below). |
+| **Transport security** | Optional server **TLS**, and opt-in **mutual TLS** (`PDCI_TLS_CA_CERTFILE` + `PDCI_TLS_REQUIRE_CLIENT_CERT`) so controller and workers authenticate each other with certificates. Cert helper: `packaging/make-certs.sh`; guide: [`deploy/MTLS.md`](deploy/MTLS.md). |
 | **Filesystem sandbox** | File-reading handlers (e.g. `pdf_metadata`) resolve every path and confine it to the worker's `data_dir`; absolute paths and `..` traversal that escape the sandbox are refused (`PermissionError`). |
 | **Least privilege (operational)** | Run the worker under a dedicated low-privilege local account; the ProcessPoolExecutor isolates each job in its own process. |
 | **Owner protection** | Per-machine policy caps CPU %, keeps a RAM reserve, can forbid GPU and battery use, and supports a hard **pause**. The scheduler treats these as *hard filters*, not hints. |
 | **Privacy of data** | The DB and `.env` are git-ignored. The controller logs node IDs and task types only — **not task payloads**. Keep secrets in `PDCI_AUTH_TOKEN`/env, not in code. |
-| **Audit trail** | Every task state transition is recorded in `task_events` (who/when/why), and resource history in `resource_usage_history`. |
+| **Audit trail** | Security actions are hash-chained in `audit_log` (above); every task state transition is also in `task_events`, with resource history in `resource_usage_history`. |
 
-**Hardening roadmap (not yet implemented):** mutual TLS with per-worker
-revocable certificates, signed job payloads, per-user quotas/fairness, and
-optional container isolation per job. These are the blueprint §14 / Phase-6
-items; the current token+TLS+sandbox model is the first secure-by-default step,
-not the finish line. Do not expose this build to an untrusted network.
+**Hardening roadmap (not yet implemented):** signed job payloads, per-user
+quotas/fairness, and optional container isolation per job. Per-worker revocable
+identities, admin permissions, the tamper-evident audit log and mutual TLS
+(blueprint §14 / Phase-6) **are now implemented** — see [`deploy/MTLS.md`](deploy/MTLS.md).
+Still, do not expose this build to an untrusted network.
+
+---
+
+## Observability & durable infra
+
+Production-grade visibility and durable state (blueprint §4 / §15), no extra hardware:
+
+- **Prometheus metrics** at `/api/v1/metrics` (dependency-free exposition): nodes
+  online, tasks by state, schedulable cores/RAM, lifecycle + security counters,
+  and per-node CPU/RAM. Admin-token-gated unless `PDCI_METRICS_PUBLIC=true`.
+- **Grafana dashboard** auto-provisioned (nodes, throughput, per-node telemetry).
+- **PostgreSQL** for durable state (`PDCI_DATABASE_URL=postgresql+psycopg://…`)
+  and **Redis** (`PDCI_REDIS_URL`) so pause/resume directives work across multiple
+  controller processes. `GET /healthz` reports both backends.
+- **Resource-usage history** per heartbeat, queryable via
+  `GET /nodes/{id}/history` and pruned after `PDCI_HISTORY_RETENTION_HOURS`.
+- **Task checkpoints** (`POST /tasks/{id}/checkpoint`): a long/batch task records
+  progress; the latest checkpoint survives worker loss and is handed back on the
+  next pull so completed work isn't repeated.
+
+One command brings up Postgres + Redis + Prometheus + Grafana:
+`docker compose -f deploy/observability/docker-compose.yml up -d` — full guide in
+[`deploy/observability/README.md`](deploy/observability/README.md).
+
+> **Scheduler note:** run the placement/reaper loops in exactly one process. If
+> you serve the API with `uvicorn --workers N`, set `PDCI_RUN_SCHEDULER=false` on
+> all but one process.
 
 ---
 
@@ -318,8 +349,16 @@ local `.env`).
 | `PDCI_HOST` | `127.0.0.1` | Bind address (`0.0.0.0` for LAN). |
 | `PDCI_PORT` | `8080` | Port. |
 | `PDCI_DATABASE_URL` | `sqlite:///./pdci.db` | Set a `postgresql+psycopg://…` URL for PostgreSQL. |
-| `PDCI_AUTH_TOKEN` | `pdci-dev-token` | Shared bearer token. **Change for anything shared.** |
+| `PDCI_AUTH_TOKEN` | `pdci-dev-token` | **Admin** (root) token. **Change for anything shared.** |
+| `PDCI_ENROLLMENT_TOKEN` | — (falls back to `PDCI_AUTH_TOKEN`) | Low-privilege join secret for worker machines. Set a distinct one on a LAN. |
+| `PDCI_AUDIT_KEY` | — (derived from `PDCI_AUTH_TOKEN`) | HMAC secret for the tamper-evident audit log. |
 | `PDCI_TLS_CERTFILE` / `PDCI_TLS_KEYFILE` | — | Enable HTTPS. |
+| `PDCI_TLS_CA_CERTFILE` / `PDCI_TLS_REQUIRE_CLIENT_CERT` | — / `false` | Enable **mutual TLS** (verify worker client certs). See [`deploy/MTLS.md`](deploy/MTLS.md). |
+| `PDCI_ADMIN_USERNAME` / `PDCI_ADMIN_PASSWORD` | — | Enable the dashboard **admin login** (signed session token). Prefer `PDCI_ADMIN_PASSWORD_HASH` (via `python -m pdci.controller.hashpw`). |
+| `PDCI_REDIS_URL` | — | Redis for **shared** pause/resume directives across processes. |
+| `PDCI_METRICS_PUBLIC` | `false` | Expose `/api/v1/metrics` without the admin token. |
+| `PDCI_HISTORY_RETENTION_HOURS` | `72` | Prune `resource_usage_history` older than this. |
+| `PDCI_RUN_SCHEDULER` | `true` | Run placement+reaper here; set `false` on extra API processes. |
 | `PDCI_HEARTBEAT_INTERVAL_S` | `5` | Advised worker heartbeat cadence. |
 | `PDCI_STALE_AFTER_S` | `20` | Mark a worker *stale* past this. |
 | `PDCI_OFFLINE_AFTER_S` | `40` | Mark *offline* and recover its tasks past this. |
@@ -331,7 +370,9 @@ local `.env`).
 | Variable | Default | Meaning |
 |---|---|---|
 | `PDCI_WORKER_CONTROLLER_URL` | `http://127.0.0.1:8080` | Controller base URL. |
-| `PDCI_WORKER_AUTH_TOKEN` | `pdci-dev-token` | Must match the controller. |
+| `PDCI_WORKER_ENROLLMENT_TOKEN` | — (falls back to `PDCI_WORKER_AUTH_TOKEN`) | Join secret presented once to enroll; the worker then uses its minted node key. |
+| `PDCI_WORKER_AUTH_TOKEN` | `pdci-dev-token` | Enrollment fallback; must match the controller when `ENROLLMENT_TOKEN` is unset. |
+| `PDCI_WORKER_CONTROLLER_CAFILE` / `CLIENT_CERTFILE` / `CLIENT_KEYFILE` | — | Client TLS material for a controller served over HTTPS / mTLS. |
 | `PDCI_WORKER_MODE` | `idle` | `normal` / `idle` / `performance` / `paused`. |
 | `PDCI_WORKER_MAX_CPU_PERCENT` | `60` | Cap on cluster CPU usage. |
 | `PDCI_WORKER_MEMORY_RESERVE_MB` | `2048` | RAM always kept for the owner. |
@@ -423,17 +464,25 @@ This was verified live (see below) and in the unit tests.
 
 ## API surface
 
-All under `/api/v1`, all require the bearer token (blueprint §16):
+All under `/api/v1` (blueprint §16). **A**=admin token, **E**=enrollment token,
+**N**=per-worker node key (admin token also accepted as root on worker routes):
 
 ```
-POST /nodes/register            GET  /nodes                 GET  /resources/available
-POST /nodes/heartbeat           GET  /cluster/summary
-POST /tasks                     GET  /tasks/{id}            GET  /tasks?state=&batch_id=
-POST /tasks/{id}/cancel
-GET  /workers/{id}              GET  /workers/{id}/tasks     ← worker pulls reserved tasks
-POST /workers/{id}/pause        POST /workers/{id}/resume    ← admin pause / resume a worker
-POST /tasks/{id}/claim          POST /tasks/{id}/result      ← worker claims / reports
+POST /nodes/register   (E)      GET  /nodes            (A)   GET  /resources/available (A)
+POST /nodes/heartbeat  (N)      GET  /cluster/summary  (A)
+POST /tasks            (A)      GET  /tasks/{id}       (A)   GET  /tasks?state=&batch_id= (A)
+POST /tasks/{id}/cancel (A)
+GET  /workers/{id}     (A)      GET  /workers/{id}/tasks (N) ← worker pulls reserved tasks
+POST /workers/{id}/pause (A)    POST /workers/{id}/resume (A) ← admin pause / resume a worker
+POST /tasks/{id}/claim (N)      POST /tasks/{id}/result  (N)  ← worker claims / reports
+POST /nodes/{id}/revoke (A)     POST /nodes/{id}/reinstate (A) ← revoke / reinstate a worker
+GET  /nodes/{id}/permissions (A) PUT /nodes/{id}/permissions (A) ← admin admission policy
+GET  /audit (A)                 GET  /audit/verify (A)        ← tamper-evident audit log
+GET  /auth/config (public)      POST /auth/login             GET /auth/me (A) ← admin login
+GET  /metrics (A*)              GET  /nodes/{id}/history (A)  ← Prometheus + usage history
+POST /tasks/{id}/checkpoint (N) GET /tasks/{id}/checkpoints (A) ← resume long/batch work
 ```
+*`/metrics` is admin-only unless `PDCI_METRICS_PUBLIC=true`.
 
 Interactive docs at `/docs`. Health at `/healthz` (no auth).
 
